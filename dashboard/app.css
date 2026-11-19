@@ -1,21 +1,21 @@
-/* Token Radar: a dark, quiet board. System fonts, no images, no network. */
+/* Token Radar: a deep-navy board with a mint signal colour. System fonts, no images, no network. */
 :root {
-  --bg: #0a0e13;
-  --panel: #10161e;
-  --panel-2: #151d27;
-  --line: #223041;
-  --line-soft: #1a2534;
-  --text: #e8eef4;
-  --muted: #8fa1b3;
-  --faint: #5f7185;
+  --bg: #090d14;
+  --panel: #101725;
+  --panel-2: #162032;
+  --line: #263650;
+  --line-soft: #1b2940;
+  --text: #eaf1f8;
+  --muted: #93a7bc;
+  --faint: #647b93;
   --accent: #3ecf8e;
-  --accent-dim: #1d3a2e;
+  --accent-dim: #14382a;
   --amber: #f5b544;
   --red: #f26d6d;
   --gold: #f5b544;
   --violet: #a78bfa;
   --sky: #4cc3ff;
-  --radius: 10px;
+  --radius: 12px;
 }
 * { box-sizing: border-box; }
 html { color-scheme: dark; }
@@ -27,7 +27,7 @@ body {
 }
 .skip { position: absolute; left: -9999px; }
 .skip:focus { left: 12px; top: 12px; background: var(--panel-2); padding: 8px 12px; border-radius: 6px; color: var(--text); z-index: 50; }
-.shell { max-width: 1240px; margin: 0 auto; padding: 20px 20px 56px; }
+.shell { max-width: 1280px; margin: 0 auto; padding: 22px 22px 56px; }
 .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sub { color: var(--muted); font-size: 12.5px; }
 .pos { color: var(--accent); }
@@ -45,7 +45,7 @@ body {
 
 /* lede */
 .lede { display: grid; grid-template-columns: 1.5fr 1fr; gap: 28px; padding: 26px 0 8px; }
-.lede h1 { font-size: 27px; line-height: 1.25; margin: 0 0 10px; font-weight: 700; }
+.lede h1 { font-size: 29px; line-height: 1.22; margin: 0 0 10px; font-weight: 750; letter-spacing: -.2px; }
 .lede h1 .hl { color: var(--accent); }
 .lede p { margin: 0; color: var(--muted); max-width: 62ch; }
 .facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-content: start; }
@@ -70,10 +70,32 @@ body {
 .tabs button[aria-pressed="true"] { background: var(--accent-dim); color: var(--accent); font-weight: 600; }
 .count { margin-left: auto; color: var(--muted); font-size: 13.5px; padding-bottom: 9px; }
 
+/* methodology strip */
+.method { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; background: linear-gradient(90deg, var(--accent-dim), var(--panel) 55%); border: 1px solid var(--line); border-radius: var(--radius); padding: 13px 18px; margin-top: 18px; }
+.method p { margin: 0; color: var(--muted); font-size: 13.5px; flex: 1 1 340px; max-width: 62ch; }
+.method p b { color: var(--text); }
+.mstats { display: flex; gap: 10px; flex-wrap: wrap; }
+.mstat { background: var(--bg); border: 1px solid var(--line-soft); border-radius: 8px; padding: 7px 12px; }
+.mstat span { display: block; color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; }
+.mstat b { font-size: 16px; }
+
+/* confidence */
+.conf { font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.conf-High { color: var(--accent); }
+.conf-Medium { color: var(--amber); }
+.conf-Low { color: var(--faint); }
+.confbox { margin-top: 12px; border: 1px solid var(--line-soft); border-radius: 8px; padding: 11px 14px; }
+.confhead { display: flex; justify-content: space-between; font-size: 13px; }
+.confhead span { color: var(--muted); text-transform: uppercase; letter-spacing: .6px; font-size: 11.5px; }
+.meter { height: 8px; background: var(--line-soft); border-radius: 4px; overflow: hidden; margin: 8px 0 6px; }
+.meter i { display: block; height: 100%; background: linear-gradient(90deg, var(--sky), var(--accent)); border-radius: 4px; }
+.confbox .why { color: var(--muted); font-size: 12.5px; margin: 0; }
+.plansum { background: var(--accent-dim); border-radius: 8px; padding: 9px 13px; color: var(--text); font-size: 13.5px; margin: 0 0 14px; }
+
 /* table */
-.panel { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); margin-top: 14px; }
+.panel { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); margin-top: 14px; box-shadow: 0 10px 28px rgba(0, 0, 0, .28); }
 .table-wrap { overflow-x: auto; border-radius: var(--radius); }
-table { border-collapse: collapse; width: 100%; min-width: 1060px; }
+table { border-collapse: collapse; width: 100%; min-width: 1180px; }
 caption { text-align: left; padding: 13px 16px 4px; color: var(--muted); font-size: 13px; }
 thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; border-bottom: 1px solid var(--line); padding: 0; text-align: left; }
 thead th.numh { text-align: right; }

@@ -1,8 +1,8 @@
 // The token radar's model: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds the
-// early radar: pre-token protocols below the watchlist floor that pass the same definition the house
-// applied to the watchlist itself. A protocol is pre-token when its index entry records no token (no
+// early radar: every other pre-token protocol that passes the same definition the house applied to
+// the watchlist itself, so the board ranks the snapshot's whole rankable pre-token universe. A protocol is pre-token when its index entry records no token (no
 // market cap, no CoinGecko id, no symbol); the snapshot's live-token protocols are kept apart and
 // shown as the market's own values, never mixed into the ranked board.
 //
@@ -11,9 +11,14 @@
 //   peers      = the protocols that already trade (a market cap is recorded), CEX aside: an
 //                exchange's token against an exchange's TVL is not a price for a DeFi protocol.
 //   multiple   = the median market-cap / TVL ratio of the traded protocols in the protocol's own
-//                category, when that category has at least MIN_PEERS traded peers; otherwise the
-//                median across every traded peer. A median, so one freak ratio moves nothing, and
+//                category, shrunk toward the global pre-token median when the category is thin:
+//                a category with fewer than SHRINK_THRESHOLD peers is trusted only in proportion
+//                n/(n+SHRINK_K), so a one-peer category moves the price only 1/7 of the way from
+//                the global median to its own. A category with no traded peers at all is priced
+//                at the global median outright. A median, so one freak ratio moves nothing, and
 //                every multiple is clamped to [MULTIPLE_FLOOR, MULTIPLE_CAP] before use.
+//   confidence = 0–100 per row, from the pricing peer group: more peers and a tighter spread of
+//                peer multiples (IQR relative to the median) both raise it; see confidenceFor.
 //   growth     = clamp(change_7d, -60, 120) per cent
 //   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT
 //   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
@@ -72,10 +77,16 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many traded peers a category needs before its own median multiple is trusted. */
 export const MIN_PEERS = 3;
+
+/** Shrinkage calibration: a category with fewer peers than this has its median shrunk toward the global median. */
+export const SHRINK_THRESHOLD = 8;
+
+/** The shrinkage prior strength: a category of n peers is weighted n/(n+SHRINK_K) against the global median. */
+export const SHRINK_K = 6;
 
 /** Every category or global multiple is clamped into this band before it prices a row. */
 export const MULTIPLE_FLOOR = 0.02;
@@ -84,24 +95,30 @@ export const MULTIPLE_CAP = 3;
 /** The early radar's floor: the snapshot's own inclusion floor, so no pre-token protocol in the file is beneath notice. */
 export const EARLY_FLOOR_USD = 5_000_000;
 
-/** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
-export const EARLY_ROWS = 300;
+/** The early radar's cap, by TVL: set far above the snapshot's protocol count so the board ranks every rankable pre-token protocol — full coverage, the cap is a safeguard, not a selection. */
+export const EARLY_ROWS = 10000;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
 
-/** One category's calibrated multiple: the median mcap/TVL of its traded peers, and how many peers priced it. */
+/** One category's calibrated multiple: the median mcap/TVL of its traded peers, how many peers priced it, and the quartiles of their ratios (the dispersion the confidence score reads). */
 export interface CategoryMultiple {
   category: string;
   multiple: number;
   peers: number;
+  q1: number;
+  q3: number;
 }
 
 /** The calibration the snapshot itself supplies: a global fallback multiple and one median per category. */
 export interface Calibration {
   global_multiple: number;
   global_peers: number;
+  global_q1: number;
+  global_q3: number;
   min_peers: number;
+  shrink_threshold: number;
+  shrink_k: number;
   multiple_floor: number;
   multiple_cap: number;
   categories: CategoryMultiple[];
@@ -112,6 +129,12 @@ export interface FarmStep {
   text: string;
   cost: string;
   time: string;
+}
+
+/** A farm plan's estimated all-in cost range, in USD: the capital position plus gas and fees. */
+export interface CostRange {
+  low: number;
+  high: number;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -130,6 +153,14 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  peer_count: number;
+  peer_multiple: number;
+  multiple_used: number;
+  growth_mult: number;
+  maturity_mult: number;
+  confidence: number;
+  est_cost_usd: CostRange;
+  est_hours: number;
   model: {
     base_multiple: number;
     growth_pct: number;
@@ -156,6 +187,14 @@ export interface RadarRow {
   base_multiple: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  peer_count: number;
+  peer_multiple: number;
+  multiple_used: number;
+  growth_mult: number;
+  maturity_mult: number;
+  confidence: number;
+  est_cost_usd: CostRange;
+  est_hours: number;
   set: 'watchlist' | 'early';
 }
 
@@ -225,10 +264,21 @@ function clampMultiple(n: number): number {
   return round6(Math.min(MULTIPLE_CAP, Math.max(MULTIPLE_FLOOR, n)));
 }
 
+/** Tukey quartiles of a non-empty list: q1 and q3 are the medians of the lower and upper halves. */
+function quartiles(values: number[]): { q1: number; q3: number } {
+  const s = [...values].sort((a, b) => a - b);
+  if (s.length === 1) return { q1: s[0]!, q3: s[0]! };
+  const mid = s.length >> 1;
+  const lower = s.slice(0, mid);
+  const upper = s.length % 2 === 1 ? s.slice(mid + 1) : s.slice(mid);
+  return { q1: round6(median(lower)), q3: round6(median(upper)) };
+}
+
 /**
  * The calibration: what the snapshot's traded protocols say a unit of TVL is worth, per category and
- * overall. A peer is a protocol with a recorded market cap and a positive TVL, CEX aside. Categories
- * are priced from their own peers only when they have at least MIN_PEERS of them (see multipleFor).
+ * overall. A peer is a protocol with a recorded market cap and a positive TVL, CEX aside. Each
+ * category records its median and its quartiles; thin categories are shrunk toward the global
+ * median at pricing time (see pricingFor).
  */
 export function calibrate(snapshot: Snapshot): Calibration {
   const byCategory = new Map<string, number[]>();
@@ -245,25 +295,84 @@ export function calibrate(snapshot: Snapshot): Calibration {
     }
   }
   const categories = [...byCategory.entries()]
-    .map(([category, ratios]) => ({ category, multiple: clampMultiple(median(ratios)), peers: ratios.length }))
+    .map(([category, ratios]) => {
+      const q = quartiles(ratios);
+      return { category, multiple: clampMultiple(median(ratios)), peers: ratios.length, q1: q.q1, q3: q.q3 };
+    })
     .sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+  const gq = all.length > 0 ? quartiles(all) : { q1: 0, q3: 0 };
   return {
     global_multiple: all.length > 0 ? clampMultiple(median(all)) : MODEL.base_multiple,
     global_peers: all.length,
+    global_q1: gq.q1,
+    global_q3: gq.q3,
     min_peers: MIN_PEERS,
+    shrink_threshold: SHRINK_THRESHOLD,
+    shrink_k: SHRINK_K,
     multiple_floor: MULTIPLE_FLOOR,
     multiple_cap: MULTIPLE_CAP,
     categories,
   };
 }
 
-/** The multiple one protocol is priced with: its category's median when the category has enough traded peers, else the global median. */
-export function multipleFor(protocol: SnapshotProtocol, calibration: Calibration): number {
-  if (protocol.category !== null) {
-    const entry = calibration.categories.find((c) => c.category === protocol.category);
-    if (entry !== undefined && entry.peers >= calibration.min_peers) return entry.multiple;
+/**
+ * A row's confidence, 0–100, from the peer group that priced it: 60% peer depth (n/(n+4), so depth
+ * saturates rather than dominating) and 40% tightness. Tightness reads the group's IQR on a log
+ * scale — peer multiples span orders of magnitude, so a linear IQR would swamp the signal — scored
+ * relative to the global pool: dispFactor = globalLogIqr / (globalLogIqr + logIqr), which is 0.5
+ * for a group exactly as dispersed as the whole pool and rises toward 1 as the group tightens.
+ * A group under 4 peers cannot demonstrate a spread, so its tightness is a fixed low 0.35 —
+ * thinness is itself the uncertainty. A row priced from the global fallback (no category peers at
+ * all) is discounted x0.8: the global group is deep but not specific to the row's category.
+ */
+export function confidenceFor(peers: number, q1: number, q3: number, fallback: boolean, globalLogIqr: number): number {
+  const peerFactor = peers / (peers + 4);
+  let dispFactor = 0.35;
+  if (peers >= 4) {
+    dispFactor = q1 > 0 && q3 > q1 ? globalLogIqr / (globalLogIqr + Math.log(q3 / q1)) : 0.25;
   }
-  return calibration.global_multiple;
+  let score = Math.round(100 * (0.6 * peerFactor + 0.4 * dispFactor));
+  if (fallback) score = Math.round(score * 0.8);
+  return Math.min(100, Math.max(0, score));
+}
+
+/** How one protocol is priced: its peer group, the group's raw median multiple, the multiple actually used after shrinkage, and the confidence that group earns. */
+export interface Pricing {
+  peerCount: number;
+  peerMultiple: number;
+  multipleUsed: number;
+  confidence: number;
+}
+
+/**
+ * The pricing of one protocol. Shrinkage calibration: a category with at least SHRINK_THRESHOLD
+ * traded peers is priced at its own median outright. Below that, the category median is shrunk
+ * toward the global pre-token median with weight n/(n+SHRINK_K) — the thinner the category, the
+ * closer the price sits to the global median — and the result is clamped to the trusted band.
+ * A protocol with no traded category peers is priced at the global median itself.
+ */
+export function pricingFor(protocol: SnapshotProtocol, calibration: Calibration): Pricing {
+  const globalLogIqr = calibration.global_q1 > 0 && calibration.global_q3 > calibration.global_q1
+    ? Math.log(calibration.global_q3 / calibration.global_q1)
+    : 1;
+  const entry = protocol.category !== null ? calibration.categories.find((c) => c.category === protocol.category) : undefined;
+  if (entry !== undefined) {
+    const n = entry.peers;
+    const w = n / (n + SHRINK_K);
+    const used = n >= SHRINK_THRESHOLD ? entry.multiple : clampMultiple(w * entry.multiple + (1 - w) * calibration.global_multiple);
+    return { peerCount: n, peerMultiple: entry.multiple, multipleUsed: used, confidence: confidenceFor(n, entry.q1, entry.q3, false, globalLogIqr) };
+  }
+  return {
+    peerCount: calibration.global_peers,
+    peerMultiple: calibration.global_multiple,
+    multipleUsed: calibration.global_multiple,
+    confidence: confidenceFor(calibration.global_peers, calibration.global_q1, calibration.global_q3, true, globalLogIqr),
+  };
+}
+
+/** The multiple one protocol is priced with: its category's median, shrunk toward the global median when the category is thin. */
+export function multipleFor(protocol: SnapshotProtocol, calibration: Calibration): number {
+  return pricingFor(protocol, calibration).multipleUsed;
 }
 
 /** The three multipliers and the implied value one protocol gets under `model`. */
@@ -336,19 +445,22 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: pre-token protocols below the watchlist floor that pass the watchlist's own
-  // definition, down to the snapshot's inclusion floor, by TVL, capped. Never a replacement for a
-  // watchlist row: a chosen protocol stays chosen.
+  // The early radar: every remaining pre-token protocol that passes the watchlist's own definition,
+  // at or above the snapshot's inclusion floor — above the watchlist floor as well as below it, so
+  // the board's coverage is every rankable pre-token protocol in the snapshot, not a sample of
+  // them. Never a replacement for a watchlist row: a chosen protocol stays chosen.
   const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd && p.tvl_usd >= EARLY_FLOOR_USD)
+    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd >= EARLY_FLOOR_USD)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const rowModel = { ...model, base_multiple: multipleFor(p, calibration) };
+    const pricing = pricingFor(p, calibration);
+    const rowModel = { ...model, base_multiple: pricing.multipleUsed };
     const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, rowModel);
-    return { p, implied, growthPct, growthMult, maturityMult, age, multiple: rowModel.base_multiple };
+    const totals = farmTotals(p, age);
+    return { p, implied, growthPct, growthMult, maturityMult, age, multiple: pricing.multipleUsed, pricing, totals };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -366,6 +478,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token',
     age_days: s.age,
     implied_value_usd: s.implied,
+    peer_count: s.pricing.peerCount,
+    peer_multiple: s.pricing.peerMultiple,
+    multiple_used: s.pricing.multipleUsed,
+    growth_mult: round4(s.growthMult),
+    maturity_mult: round4(s.maturityMult),
+    confidence: s.pricing.confidence,
+    est_cost_usd: { low: s.totals.low, high: s.totals.high },
+    est_hours: s.totals.hours,
     model: {
       base_multiple: s.multiple,
       growth_pct: s.growthPct,
@@ -409,6 +529,43 @@ function holdDaysFor(age: number | null): number {
 /** A plain-language gas estimate for working on a chain: mainnet is dear, everything else here is cheap. */
 function gasFor(chain: string): string {
   return chain === 'Ethereum' ? 'about $12 of gas' : 'about $2 of gas';
+}
+
+/** The same gas estimate as a number, for the plan totals: Ethereum $12 a transaction, other chains $2. */
+function gasUsdFor(chain: string): number {
+  return chain === 'Ethereum' ? 12 : 2;
+}
+
+/** A farm plan's totals: the estimated all-in cost range and the active time the plan asks for. */
+export interface FarmTotals {
+  low: number;
+  high: number;
+  hours: number;
+  capital: number;
+  hold_days: number;
+}
+
+/**
+ * The totals of one protocol's plan, from the same deterministic inputs as its steps — the first
+ * chain's gas, the TVL capital tier and the age-based hold. Cost low: the capital position plus
+ * setup gas (funding plus the two core actions), one upkeep transaction a week across the hold,
+ * and a final claim. Cost high: a second weekly action and a $15 buffer for fees and price drift.
+ * Hours: 45 minutes of setup, understanding and logging, plus 10 minutes a week of upkeep.
+ */
+export function farmTotals(p: SnapshotProtocol, age: number | null): FarmTotals {
+  const gas = gasUsdFor(chainOf(p));
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const feesLow = 4 * gas + weeks * gas;
+  const feesHigh = feesLow + weeks * gas + 15;
+  return {
+    low: capital + feesLow,
+    high: capital + feesHigh,
+    hours: Math.round(((45 + 10 * weeks) / 60) * 10) / 10,
+    capital,
+    hold_days: hold,
+  };
 }
 
 /**
@@ -547,19 +704,20 @@ function whyStep(p: SnapshotProtocol, chain: string): FarmStep {
 }
 
 /**
- * A protocol's farm plan: six steps — set up safely, the category's two core actions, a weekly
- * cadence with a hold, why the plan may qualify, and how to claim and keep records. The plan is
- * derived from the protocol's own record (category, chains, TVL, age), never from a hand-written
- * list of names.
+ * A protocol's farm plan: six steps — set up safely (carrying the plan's estimated total cost and
+ * time, from farmTotals), the category's two core actions, a weekly cadence with a hold, why the
+ * plan may qualify, and how to claim and keep records. The plan is derived from the protocol's
+ * own record (category, chains, TVL, age), never from a hand-written list of names.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
+  const totals = farmTotals(p, age);
   const moreChains = p.chains.length > 1 ? ` It also runs on ${p.chains.slice(1, 3).join(' and ')}: repeat the core action there too if gas is cheap, since multi-chain users are the easiest for a protocol to recognise.` : '';
   return [
     {
-      text: `Use a fresh wallet that holds only the funds you plan to farm ${p.name} with, keep its seed phrase offline, and fund it with the gas token for ${chain} before you touch the app.`,
+      text: `Use a fresh wallet that holds only the funds you plan to farm ${p.name} with, keep its seed phrase offline, and fund it with the gas token for ${chain} before you touch the app. Budget the whole plan at $${totals.low}–$${totals.high} all-in — the $${capital} position plus gas and fees — and about ${totals.hours} hours of active time across the ${hold}-day hold.`,
       cost: 'under $3 of gas for the first transaction',
       time: '5 minutes',
     },
@@ -612,6 +770,14 @@ export function radarRow(row: BoardRow, onWatchlist: boolean): RadarRow {
     base_multiple: row.model.base_multiple,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    peer_count: row.peer_count,
+    peer_multiple: row.peer_multiple,
+    multiple_used: row.multiple_used,
+    growth_mult: row.growth_mult,
+    maturity_mult: row.maturity_mult,
+    confidence: row.confidence,
+    est_cost_usd: row.est_cost_usd,
+    est_hours: row.est_hours,
     set: onWatchlist ? 'watchlist' : 'early',
   };
 }

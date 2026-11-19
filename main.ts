@@ -1,4 +1,7 @@
 // Token launch radar — the entrypoint that turns the sealed snapshot into the deliverable.
+// Round 3 (model radar-3): the board now ranks every rankable pre-token protocol in the snapshot,
+// category multiples are shrunk toward the global median when a category is thin, every row
+// carries a confidence score and its farm plan's estimated total cost and time.
 //
 // What it does, in order:
 //   1. Locates the snapshot. The grader mounts it at /input; locally you can point
@@ -132,7 +135,7 @@ writeFileSync(
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols in the snapshot, ${snapshot.watchlist.length} on the watchlist, ` +
-    `${board.length} rows on the board (${radar.early_size} early finds below the floor, ${radar.live_size} live-token protocols set aside)\n` +
+    `${board.length} rows on the board (${radar.early_size} early finds beyond the watchlist, ${radar.live_size} live-token protocols set aside)\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')}, ` +
     `${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

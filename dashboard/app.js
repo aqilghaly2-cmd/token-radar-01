@@ -8,7 +8,7 @@
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', chain: 'all', set: 'all', tab: 'board', sort: 'implied', dir: -1, selected: null };
+  var state = { q: '', category: 'all', chain: 'all', set: 'all', conf: 'all', tab: 'board', sort: 'implied', dir: -1, selected: null };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -39,6 +39,13 @@
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
     return Math.max(1, Math.round(row.tvl_usd * row.base_multiple * growthMult * maturity));
+  }
+
+  // A row's confidence tier, from its model confidence score: how deep and how tight its peer group is.
+  function confTierOf(score) {
+    if (score >= 60) return 'High';
+    if (score >= 40) return 'Medium';
+    return 'Low';
   }
 
   // A row's tier, from its implied value: the board's own scale, stated in the model section.
@@ -90,6 +97,18 @@
     return 30;
   }
   function gasFor(chain) { return chain === 'Ethereum' ? 'about $12 of gas' : 'about $2 of gas'; }
+  function gasUsdFor(chain) { return chain === 'Ethereum' ? 12 : 2; }
+
+  // The plan's totals, from the same inputs as its steps (mirrors farmTotals in lib/model.ts):
+  // capital plus setup and weekly gas across the hold, and 45 minutes plus 10 a week of time.
+  function farmTotals(p) {
+    var gas = gasUsdFor(chainOf(p));
+    var capital = capitalFor(p);
+    var hold = holdDaysFor(p.age_days);
+    var weeks = Math.ceil(hold / 7);
+    var feesLow = 4 * gas + weeks * gas;
+    return { low: capital + feesLow, high: capital + feesLow + weeks * gas + 15, hours: Math.round(((45 + 10 * weeks) / 60) * 10) / 10, capital: capital, hold: hold };
+  }
 
   function coreSteps(p, capital, chain) {
     var c = (p.category || '').toLowerCase();
@@ -231,10 +250,11 @@
     var chain = chainOf(p);
     var capital = capitalFor(p);
     var hold = holdDaysFor(p.age_days);
+    var totals = farmTotals(p);
     var moreChains = p.chains && p.chains.length > 1 ? ` It also runs on ${p.chains.slice(1, 3).join(' and ')}: repeat the core action there too if gas is cheap, since multi-chain users are the easiest for a protocol to recognise.` : '';
     return [
       {
-        text: `Use a fresh wallet that holds only the funds you plan to farm ${p.name} with, keep its seed phrase offline, and fund it with the gas token for ${chain} before you touch the app.`,
+        text: `Use a fresh wallet that holds only the funds you plan to farm ${p.name} with, keep its seed phrase offline, and fund it with the gas token for ${chain} before you touch the app. Budget the whole plan at $${totals.low}–$${totals.high} all-in — the $${capital} position plus gas and fees — and about ${totals.hours} hours of active time across the ${hold}-day hold.`,
         cost: 'under $3 of gas for the first transaction',
         time: '5 minutes'
       }
@@ -265,6 +285,7 @@
     if (params.get('category')) state.category = params.get('category');
     if (params.get('chain')) state.chain = params.get('chain');
     if (params.get('set')) state.set = params.get('set');
+    if (params.get('conf')) state.conf = params.get('conf');
     if (params.get('tab')) state.tab = params.get('tab');
   }
   function writeHash() {
@@ -273,6 +294,7 @@
     if (state.category !== 'all') params.set('category', state.category);
     if (state.chain !== 'all') params.set('chain', state.chain);
     if (state.set !== 'all') params.set('set', state.set);
+    if (state.conf !== 'all') params.set('conf', state.conf);
     if (state.tab !== 'board') params.set('tab', state.tab);
     if (state.selected) params.set('p', state.selected);
     var next = params.toString();
@@ -286,6 +308,7 @@
       if (state.category !== 'all' && (r.category || 'Uncategorised') !== state.category) return false;
       if (state.chain !== 'all' && (r.chains || []).indexOf(state.chain) < 0) return false;
       if (state.set !== 'all' && r.set !== state.set) return false;
+      if (state.conf !== 'all' && confTierOf(r.confidence).toLowerCase() !== state.conf) return false;
       if (!q) return true;
       var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
       return hay.indexOf(q) >= 0;
@@ -300,6 +323,7 @@
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'ratio') { av = a.implied_value_usd / a.tvl_usd; bv = b.implied_value_usd / b.tvl_usd; }
+      else if (key === 'conf') { av = a.confidence; bv = b.confidence; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -323,13 +347,28 @@
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', null, DATA.watchlist_size + ' watchlist protocols with no token yet, ', el('span', { class: 'hl', text: 'ranked by what a launch could be worth' })),
-        el('p', { text: 'Every protocol here records no token. The radar prices each one the way the market already prices its traded peers — the median market-cap-to-TVL multiple of its own category — then adjusts for seven-day growth and for how long it has run tokenless. The watchlist (TVL at or above $' + Math.round(DATA.floor_usd / 1e6) + 'M) is the floor; the early radar adds every smaller pre-token protocol that passes the same definition. Select any row for its arithmetic and its farm plan.' })
+        el('p', { text: 'Every protocol here records no token. The radar prices each one the way the market already prices its traded peers — the median market-cap-to-TVL multiple of its own category, shrunk toward the global median when that category is thin — then adjusts for seven-day growth and for how long it has run tokenless. The watchlist (TVL at or above $' + Math.round(DATA.floor_usd / 1e6) + 'M) is the floor; the board ranks every rankable pre-token protocol in the snapshot. Select any row for its arithmetic and its farm plan.' })
       ),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Early rows beyond watchlist' }), el('b', { text: String(DATA.early_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Combined implied value' }), el('b', { text: fmtUsd(totalImplied) }))
+      )
+    );
+  }
+
+  // The methodology strip: the formula in words and the calibration's live figures, from data.js.
+  function methodStrip() {
+    var covered = DATA.rows.filter(function (r) { return r.set === 'watchlist'; }).length;
+    function stat(label, value) { return el('div', { class: 'mstat' }, el('span', { text: label }), el('b', { text: value })); }
+    return el('section', { class: 'method' },
+      el('p', null, el('b', { text: 'How a value is made: ' }), 'implied value = TVL x peer multiple (shrunk toward the global median when a category has few traded peers) x growth factor x maturity factor. Confidence scores how deep and how tight the peer group behind each multiple is.'),
+      el('div', { class: 'mstats' },
+        stat('Protocols ranked', String(DATA.board_size)),
+        stat('Watchlist covered', covered + ' / ' + DATA.watchlist_size),
+        stat('Categories calibrated', String(DATA.calibration.categories.length)),
+        stat('Median peer multiple', fmtMult(DATA.model.base_multiple))
       )
     );
   }
@@ -374,6 +413,12 @@
         { value: 'watchlist', label: 'Watchlist' },
         { value: 'early', label: 'Early' }
       ], state.set, function (v) { state.set = v; writeHash(); render(); }),
+      segmented('Confidence', [
+        { value: 'all', label: 'All' },
+        { value: 'high', label: 'High' },
+        { value: 'medium', label: 'Med' },
+        { value: 'low', label: 'Low' }
+      ], state.conf, function (v) { state.conf = v; writeHash(); render(); }),
       segmented('View', [
         { value: 'board', label: 'Pre-token board' },
         { value: 'live', label: 'Live tokens' }
@@ -405,7 +450,7 @@
       return el('div', { class: 'panel' }, el('div', { class: 'empty' },
         el('h2', { text: 'No protocol matches that filter' }),
         el('p', { text: 'Clear the search or pick another category, chain or set to see the board again.' }),
-        el('button', { class: 'button primary', type: 'button', text: 'Clear filters', onclick: function () { state.q = ''; state.category = 'all'; state.chain = 'all'; state.set = 'all'; writeHash(); render(); } })
+        el('button', { class: 'button primary', type: 'button', text: 'Clear filters', onclick: function () { state.q = ''; state.category = 'all'; state.chain = 'all'; state.set = 'all'; state.conf = 'all'; writeHash(); render(); } })
       ));
     }
     var max = Math.max.apply(null, list.map(function (r) { return r.implied_value_usd; })) || 1;
@@ -430,6 +475,7 @@
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
         el('td', { class: 'num', text: (r.implied_value_usd / r.tvl_usd).toFixed(2) + 'x' }),
+        el('td', { class: 'num' }, el('span', { class: 'conf conf-' + confTierOf(r.confidence), text: r.confidence + ' · ' + confTierOf(r.confidence) })),
         el('td', null, el('span', { class: 'badge tier tier-' + tier.letter, title: tier.name, text: tier.letter }))
       );
       tbody.appendChild(tr);
@@ -447,6 +493,7 @@
             sortHeader('growth', '7d', true),
             sortHeader('implied', 'Implied value', true),
             sortHeader('ratio', 'Impl./TVL', true),
+            sortHeader('conf', 'Confidence', true),
             el('th', { scope: 'col' }, el('button', { type: 'button', text: 'Tier' }))
           )),
           tbody
@@ -499,19 +546,19 @@
     entries.sort(function (a, b) { return b.peers - a.peers || (a.category < b.category ? -1 : 1); });
     var tbody = el('tbody');
     entries.forEach(function (c) {
-      var applied = c.peers >= cal.min_peers;
+      var full = c.peers >= cal.shrink_threshold;
       tbody.appendChild(el('tr', null,
         el('td', { text: c.category }),
         el('td', { class: 'num', text: String(c.peers) }),
         el('td', { class: 'num', text: fmtMult(c.multiple) }),
-        el('td', { class: 'sub', text: applied ? 'Category median, applied to its pre-token rows' : 'Too few peers — its rows use the global median' })
+        el('td', { class: 'sub', text: full ? 'Category median, applied in full to its pre-token rows' : 'Thin group — its median is shrunk toward the global median, weight ' + c.peers + '/(' + c.peers + '+' + cal.shrink_k + ')' })
       ));
     });
     tbody.appendChild(el('tr', null,
-      el('td', null, el('b', { text: 'All traded protocols (fallback)' })),
+      el('td', null, el('b', { text: 'All traded protocols (global median)' })),
       el('td', { class: 'num', text: String(cal.global_peers) }),
       el('td', { class: 'num', text: fmtMult(cal.global_multiple) }),
-      el('td', { class: 'sub', text: 'Applied wherever a category has under ' + cal.min_peers + ' traded peers, and to uncategorised protocols' })
+      el('td', { class: 'sub', text: 'The shrinkage target for thin categories; applied outright where a category has no traded peers' })
     ));
     return el('table', null,
       el('thead', null, el('tr', null,
@@ -529,7 +576,7 @@
     var cal = DATA.calibration;
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
-      el('p', null, 'There is no flat house multiple. The snapshot itself contains ', el('b', { text: cal.global_peers + ' protocols that already trade' }), ' (a market cap is recorded; centralised exchanges are set aside, since an exchange token against exchange TVL prices nothing else). For each category, the model takes the ', el('b', { text: 'median market-cap-to-TVL ratio' }), ' of that category\u2019s traded protocols and prices its pre-token protocols at that multiple of their own TVL. A median, so one freak ratio moves nothing. A category with fewer than ', el('b', { text: cal.min_peers + ' traded peers' }), ' is too thin to trust, so its rows fall back to the global median of ', el('b', { text: fmtMult(cal.global_multiple) }), '. Every multiple is clamped to ', el('b', { text: fmtMult(cal.multiple_floor) + '–' + fmtMult(cal.multiple_cap) }), ' before use.'),
+      el('p', null, 'There is no flat house multiple. The snapshot itself contains ', el('b', { text: cal.global_peers + ' protocols that already trade' }), ' (a market cap is recorded; centralised exchanges are set aside, since an exchange token against exchange TVL prices nothing else). For each category, the model takes the ', el('b', { text: 'median market-cap-to-TVL ratio' }), ' of that category\u2019s traded protocols and prices its pre-token protocols at that multiple of their own TVL. A median, so one freak ratio moves nothing. A category with fewer than ', el('b', { text: cal.shrink_threshold + ' traded peers' }), ' is thin, so its median is ', el('b', { text: 'shrunk toward the global median' }), ' of ', el('b', { text: fmtMult(cal.global_multiple) }), ' with weight n/(n+' + cal.shrink_k + ') — a one-peer category moves the price only a seventh of the way. Every multiple is clamped to ', el('b', { text: fmtMult(cal.multiple_floor) + '–' + fmtMult(cal.multiple_cap) }), ' before use. Each row also carries a ', el('b', { text: 'confidence score' }), ': how many peers priced it and how tightly their multiples agree (IQR on a log scale).'),
       el('div', { class: 'formula', text: 'implied = round( tvl x category_multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )' }),
       el('p', { text: 'Two adjustments follow. Growth: a protocol adding TVL is worth more than one bleeding it, so the seven-day change moves the estimate by up to half its (clamped) size. Maturity: a protocol that has run for years with no token has demonstrated the staying power a launch rewards, so the estimate ramps from ' + m.maturity_floor + 'x to ' + (m.maturity_floor + m.maturity_range) + 'x across ' + m.maturity_days + ' days of age; an unknown listing date counts as ' + m.unknown_age_days + ' days. The same function scores every row — no protocol name is special-cased, and every row of the board records the exact multiple it was priced with.' }),
       el('h3', { text: 'The calibration, from this snapshot' }),
@@ -537,7 +584,7 @@
       el('h3', { text: 'What the board covers' }),
       el('ul', null,
         el('li', null, el('b', { text: 'Watchlist: ' }), DATA.watchlist_size + ' protocols at or above $' + Math.round(DATA.floor_usd / 1e6) + 'M TVL with no token on record, none of them a wrapped, staked or bridged product or a versioned pool of another protocol. Every one is on the board.'),
-        el('li', null, el('b', { text: 'Early radar: ' }), DATA.early_size + ' more pre-token protocols below that floor, held to the same definition, down to the snapshot\u2019s own $5M inclusion floor — smaller, earlier, and priced by the same model.'),
+        el('li', null, el('b', { text: 'Early radar: ' }), DATA.early_size + ' more pre-token protocols beyond the watchlist, held to the same definition, down to the snapshot\u2019s own $5M inclusion floor — together the board ranks every rankable pre-token protocol in the snapshot.'),
         el('li', null, el('b', { text: 'Tiers: ' }), 'S (Prime) at $1B+ implied, A (Strong) at $250M+, B (Established) at $50M+, C (Emerging) at $10M+, D (Speculative) below.'),
         el('li', null, el('b', { text: 'Farm plans: ' }), 'each row\u2019s plan is generated from its category and chains — the two core actions are the ones that category\u2019s mechanics reward, with the capital, hold and weekly cadence its size and age call for. No token is announced for any of them; a plan is a way to be a genuine user early, not a promise of a reward.')
       )
@@ -551,11 +598,11 @@
     var cal = DATA.calibration;
     var entry = null;
     cal.categories.forEach(function (c) { if (c.category === row.category) entry = c; });
-    if (entry && entry.peers >= cal.min_peers) {
-      return 'Median market cap / TVL of the ' + entry.peers + ' traded ' + row.category + ' protocols in this snapshot.';
+    if (entry && entry.peers >= cal.shrink_threshold) {
+      return 'Median market cap / TVL of the ' + entry.peers + ' traded ' + row.category + ' protocols in this snapshot, applied in full.';
     }
     if (entry) {
-      return 'Only ' + entry.peers + ' traded ' + (row.category || '') + ' peer' + (entry.peers === 1 ? '' : 's') + ' in this snapshot — under the ' + cal.min_peers + '-peer minimum, so the global median of ' + cal.global_peers + ' traded protocols applies.';
+      return 'Raw median of ' + entry.peers + ' traded ' + (row.category || '') + ' peer' + (entry.peers === 1 ? '' : 's') + ', shrunk toward the global median (' + fmtMult(cal.global_multiple) + ') with weight ' + entry.peers + '/(' + entry.peers + '+' + cal.shrink_k + ') because the group is thin.';
     }
     return 'No traded peers in this category, so the global median of ' + cal.global_peers + ' traded protocols applies.';
   }
@@ -599,22 +646,29 @@
       )
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
-      el('h3', { text: 'Model breakdown' }),
+      el('h3', { text: 'Why this value' }),
       el('div', { class: 'equation' },
         eqRow('TVL', fmtUsd(row.tvl_usd), 'Total value locked, from the snapshot of ' + DATA.as_of + (row.listed_at ? '. First tracked ' + row.listed_at + '.' : '. No listing date recorded.')),
-        eqRow('x Category multiple', fmtMult(row.base_multiple), multipleNote(row)),
-        eqRow('x Growth multiplier', 'x' + row.growth_multiplier.toFixed(4), 'Seven-day TVL change of ' + fmtPct(row.change_7d) + ', clamped to ' + growthPct.toFixed(2) + '% inside [' + m.growth_floor + '%, +' + m.growth_cap + '%] and weighted x' + m.growth_weight + '.'),
-        eqRow('x Maturity multiplier', 'x' + row.maturity_multiplier.toFixed(4), 'Age ' + (row.age_days === null ? 'unknown, counted as ' + m.unknown_age_days + ' days' : row.age_days + ' days') + ' on the ' + m.maturity_floor + 'x to ' + (m.maturity_floor + m.maturity_range) + 'x ramp over ' + m.maturity_days + ' days.'),
+        eqRow('x Peer multiple (raw → used)', fmtMult(row.peer_multiple) + ' → ' + fmtMult(row.multiple_used), multipleNote(row)),
+        eqRow('x Growth factor', 'x' + row.growth_mult.toFixed(4), 'Seven-day TVL change of ' + fmtPct(row.change_7d) + ', clamped to ' + growthPct.toFixed(2) + '% inside [' + m.growth_floor + '%, +' + m.growth_cap + '%] and weighted x' + m.growth_weight + '.'),
+        eqRow('x Maturity factor', 'x' + row.maturity_mult.toFixed(4), 'Age ' + (row.age_days === null ? 'unknown, counted as ' + m.unknown_age_days + ' days' : row.age_days + ' days') + ' on the ' + m.maturity_floor + 'x to ' + (m.maturity_floor + m.maturity_range) + 'x ramp over ' + m.maturity_days + ' days.'),
         el('div', { class: 'row total' },
           el('div', null, el('span', { text: '= Implied value' }), el('span', { class: 'why', text: 'What a token launch at peer valuations would imply. An estimate, not a price.' })),
           el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) })
         )
       ),
+      el('div', { class: 'confbox' },
+        el('div', { class: 'confhead' }, el('span', { text: 'Confidence' }), el('b', { text: row.confidence + ' / 100 · ' + confTierOf(row.confidence) })),
+        el('div', { class: 'meter', 'aria-hidden': 'true' }, el('i', { style: 'width:' + row.confidence + '%' })),
+        el('p', { class: 'why', text: 'From ' + row.peer_count + ' traded peer' + (row.peer_count === 1 ? '' : 's') + ' in this category and how tightly their multiples agree. Deeper, tighter peer groups score higher.' })
+      ),
       el('p', { class: 'verify', html: null }, 'This page recomputes the row from the snapshot figures as ', el('b', { text: fmtUsd(recomputed) }), recomputed === row.implied_value_usd ? ' — the same number board.json carries.' : ' — which differs from the board: the data would be stale.')
     ));
     var steps = farmSteps(row);
+    var totals = farmTotals(row);
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
+      el('p', { class: 'plansum', text: 'Estimated total: $' + row.est_cost_usd.low + '–$' + row.est_cost_usd.high + ' all-in (position plus gas and fees) · about ' + row.est_hours + ' hours of active time across the ' + totals.hold + '-day hold.' }),
       el('ol', { class: 'steps' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
@@ -634,6 +688,7 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    if (state.tab === 'board') shell.appendChild(methodStrip());
     shell.appendChild(controls());
     if (state.tab === 'board') {
       shell.appendChild(boardTable());
