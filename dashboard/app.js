@@ -27,6 +27,7 @@
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(days)) + 'd';
   }
+  // A multiple as the page states it: 'x' and up to four decimals, trailing zeros trimmed but one kept.
   function fmtMult(n) { return 'x' + Number(n).toFixed(4).replace(/0+$/, '').replace(/\.$/, '.0'); }
 
   // The model in one function: the page recomputes a row from the snapshot figures and the multiple
