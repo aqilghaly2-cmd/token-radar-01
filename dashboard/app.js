@@ -1,7 +1,6 @@
-// Token Radar dashboard (round 3 internals). Everything rendered here comes
-// from window.RADAR (data.js, written by main.ts) — no fetching, no network.
-// Sections: 1 state/formatting, 2 element builder, 3 farm-plan generator,
-// 4 hash/filter/sort, 5 section renderers, 6 detail dialog + render loop.
+// Token Radar dashboard (round 4). Everything rendered here comes from
+// window.RADAR (data.js, written by main.ts) — no fetching, no network.
+// Round 4 adds each row's value range and its named traded peers.
 (function () {
   'use strict';
 
@@ -9,11 +8,10 @@
   if (!RADAR) return;
   var mount = document.getElementById('board');
 
-  // The whole interactive state in one place; the hash mirrors it (section 4).
+  // View state; the hash mirrors it.
   var view = { q: '', category: 'all', chain: 'all', set: 'all', conf: 'all', tab: 'board', sort: 'implied', dir: -1, selected: null };
 
-  // --- 1. formatting ---------------------------------------------------------
-
+  // 1. formatting
   var plainUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 
   /** Dollars, abbreviated above a thousand: $999, $12K, $3.4M, $1.25B; 'n/a' when absent. */
@@ -38,13 +36,13 @@
     return Math.max(0, Math.round(days)) + 'd';
   }
 
-  /** Multiple as printed on the page: 'x' plus up to four decimals, trailing zeros trimmed to one. */
+  /** Multiple as printed: 'x' plus up to four decimals, trailing zeros trimmed to one. */
   function multipleLabel(n) { return 'x' + Number(n).toFixed(4).replace(/0+$/, '').replace(/\.$/, '.0'); }
 
   /**
-   * Recompute a row's implied value in the page, from the row's own snapshot
-   * figures and the multiple it was scored with. The detail dialog compares
-   * this against the value data.js carries, so page and board visibly agree.
+   * Recompute a row's implied value in the page from its own figures and
+   * the multiple it was scored with; the detail dialog compares this
+   * against the value data.js carries, so page and board visibly agree.
    */
   function recomputeImplied(row) {
     var model = RADAR.model;
@@ -56,7 +54,7 @@
     return Math.max(1, Math.round(row.tvl_usd * row.base_multiple * growthMult * maturity));
   }
 
-  /** Confidence wording for a score: High from 60, Medium from 40, otherwise Low. */
+  /** Confidence wording: High from 60, Medium from 40, otherwise Low. */
   function confidenceTier(score) {
     if (score >= 60) return 'High';
     if (score >= 40) return 'Medium';
@@ -73,13 +71,8 @@
     return { letter: 'D', name: 'Speculative' };
   }
 
-  // --- 2. element builder ------------------------------------------------------
-  //
-  // h(tag, attrs, ...children): attrs keys are attributes, except `class`
-  // (className), `text` (textContent) and `on<event>` (a listener). Children
-  // may be nodes, strings (becoming text nodes), arrays of nodes, or null
-  // (skipped) — which lets renderers inline conditional pieces freely.
-
+  // 2. element builder
+  // h(tag, attrs, ...children): `class`, `text` and `on<event>` are special attrs.
   function appendKids(node, kids) {
     kids.forEach(function (kid) {
       if (kid === null || kid === undefined) return;
@@ -103,10 +96,8 @@
     return node;
   }
 
-  // --- 3. farm-plan generator --------------------------------------------------
-  // A mirror of the plan code in lib/model.ts, kept word for word with it:
-  // category, chains, TVL and age decide actions, capital, hold, costs, times.
-
+  // 3. farm-plan generator
+  // Mirror of the plan code in lib/model.ts, kept word for word with it.
   function firstChain(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
 
   function capitalTier(p) {
@@ -136,8 +127,10 @@
     return { low: capital + feesLow, high: capital + feesLow + weeks * gas + 15, hours: Math.round(((45 + 10 * weeks) / 60) * 10) / 10, capital: capital, hold: hold };
   }
 
-  // The two core actions per category, as an ordered rule table: the first
-  // rule whose needles appear in the lower-cased category supplies the steps.
+  /** One farm step: its action text, what it costs, how long it takes. */
+  function S(text, cost, time) { return { text: text, cost: cost, time: time }; }
+
+  // The two core actions per category: the first matching rule wins.
   function needles() {
     var list = Array.prototype.slice.call(arguments);
     return function (c) { return list.some(function (n) { return c.indexOf(n) >= 0; }); };
@@ -145,72 +138,60 @@
 
   var CORE_ACTIONS = [
     { test: needles('cdp', 'collateral'), steps: function (p, capital, chain, gas) { return [
-      { text: `Deposit $${capital} of the main collateral asset (ETH or a liquid staking token) into a ${p.name} vault on ${chain} and mint its stablecoin against it, keeping the collateral ratio above 200% so the position survives a sharp drop.`, cost: `$${capital} of collateral and ${gas}`, time: '15 minutes to set up' },
-      { text: `Park the minted stablecoin in ${p.name}'s own stability pool or savings rate if it offers one, so both sides of the position — the vault and the stablecoin — sit in your wallet's history.`, cost: 'no extra capital, the minted coins are reused', time: '10 minutes' }
+      S(`Deposit $${capital} of the main collateral asset (ETH or a liquid staking token) into a ${p.name} vault on ${chain} and mint its stablecoin against it, keeping the collateral ratio above 200% so the position survives a sharp drop.`, `$${capital} of collateral and ${gas}`, '15 minutes to set up'),
+      S(`Park the minted stablecoin in ${p.name}'s own stability pool or savings rate if it offers one, so both sides of the position — the vault and the stablecoin — sit in your wallet's history.`, 'no extra capital, the minted coins are reused', '10 minutes')
     ]; } },
     { test: needles('lend'), steps: function (p, capital, chain, gas) { return [
-      { text: `Supply $${capital} of USDC to ${p.name}'s main market on ${chain}; if the market lists ETH or a stablecoin pair you already hold, supply that instead so the deposit is a real lending position, not a pass-through.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Borrow no more than 40% of what your collateral allows against the position and re-supply the borrowed asset once, then leave the loop alone: a live borrow is the usage lending protocols weigh most, and a conservative one will not be liquidated by an ordinary dip.`, cost: 'the borrow is covered by your own collateral', time: '10 minutes, then nothing weekly but a health check' }
+      S(`Supply $${capital} of USDC to ${p.name}'s main market on ${chain}; if the market lists ETH or a stablecoin pair you already hold, supply that instead so the deposit is a real lending position, not a pass-through.`, `$${capital} of capital and ${gas}`, '15 minutes to set up'),
+      S(`Borrow no more than 40% of what your collateral allows against the position and re-supply the borrowed asset once, then leave the loop alone: a live borrow is the usage lending protocols weigh most, and a conservative one will not be liquidated by an ordinary dip.`, 'the borrow is covered by your own collateral', '10 minutes, then nothing weekly but a health check')
     ]; } },
     { test: needles('dex'), steps: function (p, capital, chain, gas) { return [
-      { text: `Swap $${capital} of USDC for the chain's main asset and back on ${p.name} on ${chain}, in two or three separate transactions on different days, so your wallet builds a genuine trading history rather than one wash-sized trade.`, cost: `$${capital} of trading capital and ${gas} per swap`, time: '10 minutes per swap' },
-      { text: `Add $${capital} as liquidity to ${p.name}'s busiest stable or majors pool on ${chain} and keep the LP position open; liquidity that stays through a full week counts for more than volume that flashes in and out.`, cost: `$${capital} in the pool, earning its trading fees`, time: '15 minutes to set up' }
+      S(`Swap $${capital} of USDC for the chain's main asset and back on ${p.name} on ${chain}, in two or three separate transactions on different days, so your wallet builds a genuine trading history rather than one wash-sized trade.`, `$${capital} of trading capital and ${gas} per swap`, '10 minutes per swap'),
+      S(`Add $${capital} as liquidity to ${p.name}'s busiest stable or majors pool on ${chain} and keep the LP position open; liquidity that stays through a full week counts for more than volume that flashes in and out.`, `$${capital} in the pool, earning its trading fees`, '15 minutes to set up')
     ]; } },
     { test: needles('curator', 'allocator'), steps: function (p, capital, chain, gas) { return [
-      { text: `Deposit $${capital} of USDC into a ${p.name} vault on ${chain} — pick the vault with the longest track record, not the highest advertised yield — and keep the vault shares in the wallet that deposited.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Once a month, add a small top-up or move a slice of the position to a second ${p.name} vault on ${chain}, so the wallet shows continuing allocation decisions rather than a single forgotten deposit.`, cost: 'about $25 per top-up and $2 of gas', time: '10 minutes a month' }
+      S(`Deposit $${capital} of USDC into a ${p.name} vault on ${chain} — pick the vault with the longest track record, not the highest advertised yield — and keep the vault shares in the wallet that deposited.`, `$${capital} of capital and ${gas}`, '15 minutes to set up'),
+      S(`Once a month, add a small top-up or move a slice of the position to a second ${p.name} vault on ${chain}, so the wallet shows continuing allocation decisions rather than a single forgotten deposit.`, 'about $25 per top-up and $2 of gas', '10 minutes a month')
     ]; } },
     { test: needles('yield', 'farm', 'liquidity manager'), steps: function (p, capital, chain, gas) { return [
-      { text: `Deposit $${capital} of USDC (or the stable pair the vault asks for) into ${p.name}'s main vault on ${chain} and keep the receipt shares; a managed position that compounds is exactly the usage a yield protocol can verify later.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Claim any rewards the vault pays each week and redeposit them into the same ${p.name} vault, so the wallet's history shows the full deposit–earn–compound loop the product is built around.`, cost: 'about $2 of gas a week', time: '10 minutes a week' }
+      S(`Deposit $${capital} of USDC (or the stable pair the vault asks for) into ${p.name}'s main vault on ${chain} and keep the receipt shares; a managed position that compounds is exactly the usage a yield protocol can verify later.`, `$${capital} of capital and ${gas}`, '15 minutes to set up'),
+      S(`Claim any rewards the vault pays each week and redeposit them into the same ${p.name} vault, so the wallet's history shows the full deposit–earn–compound loop the product is built around.`, 'about $2 of gas a week', '10 minutes a week')
     ]; } },
     { test: needles('rwa'), steps: function (p, capital, chain, gas) { return [
-      { text: `Complete ${p.name}'s onboarding or allowlist step if it runs one, then mint $${capital} of its yield-bearing asset on ${chain}; for real-world-asset protocols the verified, held position is the whole game.`, cost: `$${capital} of capital and ${gas}, plus any onboarding fee it names`, time: '20 minutes including onboarding' },
-      { text: `Hold the asset through at least one full distribution or interest period on ${chain} and claim the payout from ${p.name}'s own page, so the wallet shows a complete hold-and-receive cycle.`, cost: 'nothing while you hold', time: 'one distribution period' }
+      S(`Complete ${p.name}'s onboarding or allowlist step if it runs one, then mint $${capital} of its yield-bearing asset on ${chain}; for real-world-asset protocols the verified, held position is the whole game.`, `$${capital} of capital and ${gas}, plus any onboarding fee it names`, '20 minutes including onboarding'),
+      S(`Hold the asset through at least one full distribution or interest period on ${chain} and claim the payout from ${p.name}'s own page, so the wallet shows a complete hold-and-receive cycle.`, 'nothing while you hold', 'one distribution period')
     ]; } },
     { test: needles('derivative', 'perpetual', 'option', 'synthetic'), steps: function (p, capital, chain, gas) { return [
-      { text: `Deposit $${capital} of USDC as margin on ${p.name} on ${chain} and open one small, hedged position — long the asset you hold elsewhere or a tiny short — sized so a bad week cannot liquidate it.`, cost: `$${capital} of margin and ${gas}`, time: '20 minutes to set up' },
-      { text: `Trade a modest amount each week on ${p.name} — adjust the hedge, roll it, or open and close one small position — so the wallet accumulates real trading days, the metric derivatives venues can actually verify.`, cost: 'about $2 of gas and normal trading fees a week', time: '15 minutes a week' }
+      S(`Deposit $${capital} of USDC as margin on ${p.name} on ${chain} and open one small, hedged position — long the asset you hold elsewhere or a tiny short — sized so a bad week cannot liquidate it.`, `$${capital} of margin and ${gas}`, '20 minutes to set up'),
+      S(`Trade a modest amount each week on ${p.name} — adjust the hedge, roll it, or open and close one small position — so the wallet accumulates real trading days, the metric derivatives venues can actually verify.`, 'about $2 of gas and normal trading fees a week', '15 minutes a week')
     ]; } },
     { test: needles('basis'), steps: function (p, capital, chain, gas) { return [
-      { text: `Deposit $${capital} of USDC into ${p.name}'s basis vault on ${chain} and keep the shares; the strategy only exists while capital stays in, so an uninterrupted hold is the signal.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Claim the vault's yield from ${p.name}'s page each month and redeposit it, adding one claim-and-compound cycle per period to the wallet's history.`, cost: 'about $2 of gas a month', time: '10 minutes a month' }
+      S(`Deposit $${capital} of USDC into ${p.name}'s basis vault on ${chain} and keep the shares; the strategy only exists while capital stays in, so an uninterrupted hold is the signal.`, `$${capital} of capital and ${gas}`, '15 minutes to set up'),
+      S(`Claim the vault's yield from ${p.name}'s page each month and redeposit it, adding one claim-and-compound cycle per period to the wallet's history.`, 'about $2 of gas a month', '10 minutes a month')
     ]; } },
     { test: needles('stak', 'restak'), steps: function (p, capital, chain, gas) { return [
-      { text: `Stake $${capital} of ${chain}'s native staking asset through ${p.name} and keep the receipt token in the same wallet; unstaking and restaking elsewhere breaks the history you are building.`, cost: `$${capital} of the staking asset and ${gas}`, time: '15 minutes to set up' },
-      { text: `Claim staking rewards from ${p.name} each month and restake them, so the position grows by the protocol's own yield rather than by fresh deposits alone.`, cost: 'about $2 of gas a month', time: '10 minutes a month' }
+      S(`Stake $${capital} of ${chain}'s native staking asset through ${p.name} and keep the receipt token in the same wallet; unstaking and restaking elsewhere breaks the history you are building.`, `$${capital} of the staking asset and ${gas}`, '15 minutes to set up'),
+      S(`Claim staking rewards from ${p.name} each month and restake them, so the position grows by the protocol's own yield rather than by fresh deposits alone.`, 'about $2 of gas a month', '10 minutes a month')
     ]; } },
     { test: function (c) { return c === 'chain'; }, steps: function (p, capital, chain, gas) { return [
-      { text: `Bridge $${capital} of USDC onto ${p.name}'s chain and keep it there: hold a balance, pay gas in the native token and make the chain itself your home chain for this farm.`, cost: `$${capital} moved over and a few dollars of bridge and gas fees`, time: '20 minutes to set up' },
-      { text: `Use two or three of the chain's native apps each week — a swap, a lending deposit, a name or NFT mint — so the wallet reads as a real resident of ${p.name}, not a tourist.`, cost: 'about $2 of gas a week', time: '15 minutes a week' }
-    ]; } },
-    { test: needles('insurance'), steps: function (p, capital, chain, gas) { return [
-      { text: `Buy $${capital} of cover from ${p.name} on ${chain} against a position you genuinely hold — a lending deposit or LP position — for the longest term it offers at that size.`, cost: `the cover premium on $${capital}, typically a few dollars a month`, time: '15 minutes to set up' },
-      { text: `Renew the cover when it lapses rather than letting it expire, so the wallet shows continuous protected usage of ${p.name} across more than one period.`, cost: 'the renewal premium', time: '10 minutes per renewal' }
+      S(`Bridge $${capital} of USDC onto ${p.name}'s chain and keep it there: hold a balance, pay gas in the native token and make the chain itself your home chain for this farm.`, `$${capital} moved over and a few dollars of bridge and gas fees`, '20 minutes to set up'),
+      S(`Use two or three of the chain's native apps each week — a swap, a lending deposit, a name or NFT mint — so the wallet reads as a real resident of ${p.name}, not a tourist.`, 'about $2 of gas a week', '15 minutes a week')
     ]; } },
     { test: needles('stable', 'algo'), steps: function (p, capital, chain, gas) { return [
-      { text: `Mint or deposit $${capital} through ${p.name} on ${chain} to hold its stable asset (or the staked form of it), using the protocol's own mint page rather than only buying on an exchange.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Use the stable asset once a week — a payment, a swap, or a deposit into a partner market ${p.name} lists — so the wallet shows the coin in circulation, not just minted and idle.`, cost: 'about $2 of gas a week', time: '10 minutes a week' }
+      S(`Mint or deposit $${capital} through ${p.name} on ${chain} to hold its stable asset (or the staked form of it), using the protocol's own mint page rather than only buying on an exchange.`, `$${capital} of capital and ${gas}`, '15 minutes to set up'),
+      S(`Use the stable asset once a week — a payment, a swap, or a deposit into a partner market ${p.name} lists — so the wallet shows the coin in circulation, not just minted and idle.`, 'about $2 of gas a week', '10 minutes a week')
     ]; } },
     { test: needles('bridge'), steps: function (p, capital, chain, gas) { return [
-      { text: `Bridge $${capital} of USDC from ${chain} to a second chain ${p.name} supports, then bridge a smaller amount back a week later, so the wallet has genuine two-way crossings rather than a single hop.`, cost: `$${capital} moved and a few dollars of bridge fees`, time: '20 minutes per crossing' },
-      { text: `After each crossing, use the bridged funds in one app on the destination chain — a swap or a deposit — before moving on, which is the behaviour bridges say they reward when they launch.`, cost: 'about $2 of gas per use', time: '10 minutes per crossing' }
-    ]; } },
-    { test: needles('index'), steps: function (p, capital, chain, gas) { return [
-      { text: `Buy $${capital} of ${p.name}'s index token on ${chain} through its own mint page if it has one, and hold the token in the minting wallet.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Add a small top-up each month rather than trading in and out, so the wallet shows the steady holding pattern index products are built for.`, cost: 'about $25 per top-up', time: '10 minutes a month' }
+      S(`Bridge $${capital} of USDC from ${chain} to a second chain ${p.name} supports, then bridge a smaller amount back a week later, so the wallet has genuine two-way crossings rather than a single hop.`, `$${capital} moved and a few dollars of bridge fees`, '20 minutes per crossing'),
+      S(`After each crossing, use the bridged funds in one app on the destination chain — a swap or a deposit — before moving on, which is the behaviour bridges say they reward when they launch.`, 'about $2 of gas per use', '10 minutes per crossing')
     ]; } },
     { test: needles('payment', 'card'), steps: function (p, capital, chain, gas) { return [
-      { text: `Fund a ${p.name} account or card with $${capital} from your wallet on ${chain}, completing whatever identity step the product itself requires.`, cost: `$${capital} of funding and any fee the product names`, time: '20 minutes to set up' },
-      { text: `Make real payments with ${p.name} each week — ordinary spending, not transfers to yourself — since transaction count from genuine use is the only history a payments product can reward.`, cost: 'your normal spending, no extra capital', time: 'a few minutes a week' }
+      S(`Fund a ${p.name} account or card with $${capital} from your wallet on ${chain}, completing whatever identity step the product itself requires.`, `$${capital} of funding and any fee the product names`, '20 minutes to set up'),
+      S(`Make real payments with ${p.name} each week — ordinary spending, not transfers to yourself — since transaction count from genuine use is the only history a payments product can reward.`, 'your normal spending, no extra capital', 'a few minutes a week')
     ]; } },
     { test: needles('prediction'), steps: function (p, capital, chain, gas) { return [
-      { text: `Fund $${capital} on ${p.name} and take small positions in two or three liquid markets you have an actual view on, sized so being wrong costs a few dollars.`, cost: `$${capital} of funding and normal market fees`, time: '20 minutes to set up' },
-      { text: `Trade once a week — open, adjust or settle a position — and claim settlements from ${p.name}'s own page, building the steady participation record prediction markets can verify.`, cost: 'a few dollars of positions a week', time: '15 minutes a week' }
-    ]; } },
-    { test: needles('launchpad'), steps: function (p, capital, chain, gas) { return [
-      { text: `Register the wallet with ${p.name} on ${chain} and complete its participation steps (allowlist, KYC where the sale itself requires it) before any sale opens, not after.`, cost: 'no capital until a sale you choose', time: '20 minutes to register' },
-      { text: `Take a small allocation — around $${capital} — in one sale and hold whatever it distributes for at least a month, rather than flipping it on the first day.`, cost: `$${capital} only in a sale you have read`, time: '15 minutes per sale' }
+      S(`Fund $${capital} on ${p.name} and take small positions in two or three liquid markets you have an actual view on, sized so being wrong costs a few dollars.`, `$${capital} of funding and normal market fees`, '20 minutes to set up'),
+      S(`Trade once a week — open, adjust or settle a position — and claim settlements from ${p.name}'s own page, building the steady participation record prediction markets can verify.`, 'a few dollars of positions a week', '15 minutes a week')
     ]; } }
   ];
 
@@ -222,8 +203,8 @@
       if (CORE_ACTIONS[i].test(c)) return CORE_ACTIONS[i].steps(p, capital, chain, gas);
     }
     return [
-      { text: `Deposit $${capital} of USDC into ${p.name} on ${chain} through its main app and keep the position open; use the product the way its own documentation describes, not a side door.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Return to ${p.name} once a week for one real action — a deposit, a claim, a vote or a setting change — so the wallet accumulates the repeated, dated usage that distinguishes a user from a passer-by.`, cost: 'about $2 of gas a week', time: '10 minutes a week' }
+      S(`Deposit $${capital} of USDC into ${p.name} on ${chain} through its main app and keep the position open; use the product the way its own documentation describes, not a side door.`, `$${capital} of capital and ${gas}`, '15 minutes to set up'),
+      S(`Return to ${p.name} once a week for one real action — a deposit, a claim, a vote or a setting change — so the wallet accumulates the repeated, dated usage that distinguishes a user from a passer-by.`, 'about $2 of gas a week', '10 minutes a week')
     ];
   }
 
@@ -238,11 +219,12 @@
     else if (c.indexOf('stak') >= 0 || c.indexOf('restak') >= 0) reason = 'an unbroken staking position and rewards claimed and restaked on schedule';
     else if (c.indexOf('bridge') >= 0 || c === 'chain') reason = 'genuine crossings and on-chain activity on the far side, spread across weeks';
     else if (c.indexOf('rwa') >= 0 || c.indexOf('basis') >= 0 || c.indexOf('stable') >= 0) reason = 'a verified position held through full distribution periods, with payouts claimed from the protocol itself';
-    return {
-      text: `Why this may qualify: ${p.name} has announced no token, so nothing here is promised — but when protocols in this category have launched, they have typically weighted ${reason}. The plan above is built to leave exactly that record on ${chain}.`,
-      cost: 'nothing beyond the plan itself',
-      time: '5 minutes to understand before you start'
-    };
+    return S(`Why this may qualify: ${p.name} has announced no token, so nothing here is promised — but when protocols in this category have launched, they have typically weighted ${reason}. The plan above is built to leave exactly that record on ${chain}.`, 'nothing beyond the plan itself', '5 minutes to understand before you start');
+  }
+
+  /** The monthly review step: two triggers that justify touching the position, and no others. */
+  function reviewStep(p) {
+    return S(`Review the position on the first day of each month and act on two triggers only: if ${p.name} announces a token, a points programme or a snapshot, follow the steps its own page publishes within a week; if its TVL has fallen by more than a third since you entered, or the app is being wound down, withdraw in an orderly way instead of riding it to zero. Every other month, leave the position exactly as it is — extra transactions are not extra credit.`, 'nothing unless a trigger fires', '10 minutes a month');
   }
 
   /** One step rendered as a single string, with the same length window the model applies. */
@@ -253,38 +235,24 @@
     return s;
   }
 
-  /** The full six-step plan for a row, as rendered strings. */
+  /** The full seven-step plan for a row, as rendered strings. */
   function buildFarmPlan(p) {
     var chain = firstChain(p);
     var capital = capitalTier(p);
     var hold = holdLength(p.age_days);
     var totals = planTotals(p);
     var moreChains = p.chains && p.chains.length > 1 ? ` It also runs on ${p.chains.slice(1, 3).join(' and ')}: repeat the core action there too if gas is cheap, since multi-chain users are the easiest for a protocol to recognise.` : '';
-    var steps = [{
-      text: `Use a fresh wallet that holds only the funds you plan to farm ${p.name} with, keep its seed phrase offline, and fund it with the gas token for ${chain} before you touch the app. Budget the whole plan at $${totals.low}–$${totals.high} all-in — the $${capital} position plus gas and fees — and about ${totals.hours} hours of active time across the ${hold}-day hold.`,
-      cost: 'under $3 of gas for the first transaction',
-      time: '5 minutes'
-    }];
+    var steps = [S(`Use a fresh wallet that holds only the funds you plan to farm ${p.name} with, keep its seed phrase offline, and fund it with the gas token for ${chain} before you touch the app. Budget the whole plan at $${totals.low}–$${totals.high} all-in — the $${capital} position plus gas and fees — and about ${totals.hours} hours of active time across the ${hold}-day hold.`, 'under $3 of gas for the first transaction', '5 minutes')];
     steps = steps.concat(coreActions(p, capital, chain));
-    steps.push({
-      text: `Keep the position open for at least ${hold} days and repeat the core action weekly, so the activity lands in more than one weekly snapshot of ${p.name}'s usage.${moreChains}`,
-      cost: `the $${capital} stays in the position, plus about $2 of gas a week`,
-      time: `${hold} days, 10 minutes a week`
-    });
+    steps.push(S(`Keep the position open for at least ${hold} days and repeat the core action weekly, so the activity lands in more than one weekly snapshot of ${p.name}'s usage.${moreChains}`, `the $${capital} stays in the position, plus about $2 of gas a week`, `${hold} days, 10 minutes a week`));
     steps.push(rationaleStep(p, chain));
-    steps.push({
-      text: `Before you withdraw, open ${p.name}'s own points or rewards page and claim only from the link it publishes — never from a search result or a message — then write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
-      cost: 'no fee to check, and never pay to claim',
-      time: '10 minutes'
-    });
+    steps.push(reviewStep(p));
+    steps.push(S(`Before you withdraw, open ${p.name}'s own points or rewards page and claim only from the link it publishes — never from a search result or a message — then write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`, 'no fee to check, and never pay to claim', '10 minutes'));
     return steps.map(renderStepText);
   }
 
-  // --- 4. hash state, filtering, sorting ---------------------------------------
-  //
-  // The hash is the view's address: search, filters, tab and the open protocol
-  // all round-trip through it, so any view can be linked or screenshotted.
-
+  // 4. hash state, filtering, sorting
+  // The hash is the view's address, so any view can be linked or screenshotted.
   function parseHash() {
     var hash = window.location.hash.replace(/^#/, '');
     if (!hash) return;
@@ -350,8 +318,7 @@
     });
   }
 
-  // --- 5. section renderers ------------------------------------------------------
-
+  // 5. section renderers
   function topBar() {
     return h('header', { class: 'top' },
       h('div', { class: 'brand' }, h('span', { class: 'mark' }), h('span', { class: 'brand-name', text: 'Token Radar' })),
@@ -368,7 +335,7 @@
     return h('section', { class: 'lede' },
       h('div', null,
         h('h1', null, RADAR.watchlist_size + ' watchlist protocols with no token yet, ', h('span', { class: 'hl', text: 'ranked by what a launch could be worth' })),
-        h('p', { text: 'Every protocol here records no token. The radar prices each one the way the market already prices its traded peers — the median market-cap-to-TVL multiple of its own category, shrunk toward the global median when that category is thin — then adjusts for seven-day growth and for how long it has run tokenless. The watchlist (TVL at or above $' + Math.round(RADAR.floor_usd / 1e6) + 'M) is the floor; the board ranks every rankable pre-token protocol in the snapshot. Select any row for its arithmetic and its farm plan.' })
+        h('p', { text: 'Every protocol here records no token. Each is priced at the median market-cap-to-TVL multiple of its own category, shrunk toward the global median when that category is thin, then adjusted for seven-day growth and for how long it has run tokenless. No value travels alone: each row also carries the range its peer group’s middle half spans, and its detail view names the traded peers behind the multiple. The watchlist (TVL at or above $' + Math.round(RADAR.floor_usd / 1e6) + 'M) is the floor; the board ranks every rankable pre-token protocol in the snapshot. Select any row for its arithmetic, its peers and its farm plan.' })
       ),
       h('div', { class: 'facts' },
         h('div', { class: 'fact' }, h('span', { text: 'Watchlist covered' }), h('b', { text: RADAR.watchlist_size + ' / ' + RADAR.watchlist_size })),
@@ -384,7 +351,7 @@
     var covered = RADAR.rows.filter(function (r) { return r.set === 'watchlist'; }).length;
     function stat(label, value) { return h('div', { class: 'mstat' }, h('span', { text: label }), h('b', { text: value })); }
     return h('section', { class: 'method' },
-      h('p', null, h('b', { text: 'How a value is made: ' }), 'implied value = TVL x peer multiple (shrunk toward the global median when a category has few traded peers) x growth factor x maturity factor. Confidence scores how deep and how tight the peer group behind each multiple is.'),
+      h('p', null, h('b', { text: 'How a value is made: ' }), 'implied value = TVL x peer multiple (shrunk toward the global median when a category has few traded peers) x growth factor x maturity factor. The whisker under each value is its range: the same arithmetic at the peer group’s first and third quartile multiples. Confidence scores how deep and tight the peer group behind each multiple is.'),
       h('div', { class: 'mstats' },
         stat('Protocols ranked', String(RADAR.board_size)),
         stat('Watchlist covered', covered + ' / ' + RADAR.watchlist_size),
@@ -410,12 +377,7 @@
     RADAR.rows.forEach(function (r) { (r.chains || []).forEach(function (c) { chainCounts[c] = (chainCounts[c] || 0) + 1; }); });
     var chains = Object.keys(chainCounts).sort(function (a, b) { return chainCounts[b] - chainCounts[a] || (a < b ? -1 : 1); });
     var search = h('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: view.q, 'aria-label': 'Search the board' });
-    search.addEventListener('input', function () {
-      view.q = search.value; syncHash(); draw();
-      // draw() rebuilds the controls, so hand focus and the caret back to the new search box.
-      var again = document.getElementById('q');
-      if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
-    });
+    search.addEventListener('input', function () { view.q = search.value; syncHash(); draw(); var again = document.getElementById('q'); if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); } });
     var catSelect = h('select', { id: 'category', 'aria-label': 'Filter by category' },
       h('option', { value: 'all', text: 'All categories' }),
       categories.map(function (c) { return h('option', { value: c, text: c, selected: c === view.category ? 'selected' : null }); })
@@ -468,8 +430,30 @@
     return h('div', { class: 'chips' }, shown);
   }
 
+  /**
+   * The value cell: a bar for the point value and, under it, the row's
+   * quartile whisker — value_range.low to .high on the same scale, with a
+   * tick where the point value sits inside it.
+   */
+  function valueCell(r, max, maxHigh) {
+    var range = r.value_range || { low: r.implied_value_usd, high: r.implied_value_usd };
+    var left = Math.max(0, (range.low / maxHigh) * 100);
+    var width = Math.max(1.5, ((range.high - range.low) / maxHigh) * 100);
+    var tick = Math.min(100, Math.max(0, (r.implied_value_usd / maxHigh) * 100));
+    return h('td', null, h('div', { class: 'implied' },
+      h('div', { class: 'bars' },
+        h('div', { class: 'bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
+        h('div', { class: 'whisk', 'aria-hidden': 'true' },
+          h('i', { style: 'left:' + left.toFixed(1) + '%;width:' + width.toFixed(1) + '%' }),
+          h('b', { style: 'left:' + tick.toFixed(1) + '%' })
+        )
+      ),
+      h('span', { class: 'num', text: money(r.implied_value_usd) })
+    ));
+  }
+
   /** One board row as a table row; the whole row opens the detail dialog. */
-  function boardRowNode(r, max) {
+  function boardRowNode(r, max, maxHigh) {
     var tier = valueTier(r);
     var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
     return h('tr', {
@@ -484,10 +468,7 @@
       h('td', null, chainBadges(r.chains)),
       h('td', { class: 'num', text: money(r.tvl_usd) }),
       h('td', { class: 'num ' + growthClass, text: r.change_7d === null ? 'n/a' : pctChange(r.change_7d) }),
-      h('td', null, h('div', { class: 'implied' },
-        h('div', { class: 'bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
-        h('span', { class: 'num', text: money(r.implied_value_usd) })
-      )),
+      valueCell(r, max, maxHigh),
       h('td', { class: 'num', text: (r.implied_value_usd / r.tvl_usd).toFixed(2) + 'x' }),
       h('td', { class: 'num' }, h('span', { class: 'conf conf-' + confidenceTier(r.confidence), text: r.confidence + ' · ' + confidenceTier(r.confidence) })),
       h('td', null, h('span', { class: 'badge tier tier-' + tier.letter, title: tier.name, text: tier.letter }))
@@ -504,23 +485,24 @@
       ));
     }
     var max = Math.max.apply(null, list.map(function (r) { return r.implied_value_usd; })) || 1;
+    var maxHigh = Math.max.apply(null, list.map(function (r) { return (r.value_range || { high: r.implied_value_usd }).high; })) || 1;
     var tbody = h('tbody');
-    list.forEach(function (r) { tbody.appendChild(boardRowNode(r, max)); });
+    list.forEach(function (r) { tbody.appendChild(boardRowNode(r, max, maxHigh)); });
     return h('div', { class: 'panel' },
       h('div', { class: 'table-wrap' },
         h('table', null,
-          h('caption', { text: 'Pre-token protocols, strongest implied value first. Select a row for its model breakdown and farm plan.' }),
+          h('caption', { text: 'Pre-token protocols, strongest implied value first; the whisker under each value is its peer-quartile range. Select a row for its model breakdown, its named peers and its farm plan.' }),
           h('thead', null, h('tr', null,
             columnHead('rank', 'Rank'),
             columnHead('name', 'Protocol'),
-            h('th', { scope: 'col' }, h('button', { type: 'button', class: 'plain', text: 'Category' })),
-            h('th', { scope: 'col' }, h('button', { type: 'button', class: 'plain', text: 'Chains' })),
+            h('th', { scope: 'col', text: 'Category' }),
+            h('th', { scope: 'col', text: 'Chains' }),
             columnHead('tvl', 'TVL', true),
             columnHead('growth', '7d', true),
             columnHead('implied', 'Implied value', true),
             columnHead('ratio', 'Impl./TVL', true),
             columnHead('conf', 'Confidence', true),
-            h('th', { scope: 'col' }, h('button', { type: 'button', text: 'Tier' }))
+            h('th', { scope: 'col', text: 'Tier' })
           )),
           tbody
         )
@@ -532,7 +514,6 @@
     var tbody = h('tbody');
     RADAR.live.forEach(function (r) {
       tbody.appendChild(h('tr', null,
-        h('td', { class: 'num rank', text: 'live' }),
         h('td', null, h('div', { class: 'name' }, h('b', { text: r.name }), h('span', { class: 'slug', text: r.slug }))),
         h('td', null, h('span', { text: r.category || 'Uncategorised' })),
         h('td', null, chainBadges(r.chains)),
@@ -548,15 +529,14 @@
         h('table', null,
           h('caption', { text: 'Already trading: the largest live-token protocols in the snapshot. They are never ranked — but their market-cap-to-TVL ratios are the peers the pre-token board is priced from, category by category.' }),
           h('thead', null, h('tr', null,
-            h('th', { scope: 'col' }, h('button', { type: 'button', text: 'Status' })),
-            h('th', { scope: 'col' }, h('button', { type: 'button', text: 'Protocol' })),
-            h('th', { scope: 'col' }, h('button', { type: 'button', text: 'Category' })),
-            h('th', { scope: 'col' }, h('button', { type: 'button', text: 'Chains' })),
-            h('th', { scope: 'col', class: 'numh' }, h('button', { type: 'button', text: 'TVL' })),
-            h('th', { scope: 'col', class: 'numh' }, h('button', { type: 'button', text: '7d' })),
-            h('th', { scope: 'col', class: 'numh' }, h('button', { type: 'button', text: 'Market cap' })),
-            h('th', { scope: 'col', class: 'numh' }, h('button', { type: 'button', text: 'Mcap/TVL' })),
-            h('th', { scope: 'col' }, h('button', { type: 'button', text: 'Token' }))
+            h('th', { scope: 'col', text: 'Protocol' }),
+            h('th', { scope: 'col', text: 'Category' }),
+            h('th', { scope: 'col', text: 'Chains' }),
+            h('th', { scope: 'col', class: 'numh', text: 'TVL' }),
+            h('th', { scope: 'col', class: 'numh', text: '7d' }),
+            h('th', { scope: 'col', class: 'numh', text: 'Market cap' }),
+            h('th', { scope: 'col', class: 'numh', text: 'Mcap/TVL' }),
+            h('th', { scope: 'col', text: 'Token' })
           )),
           tbody
         )
@@ -603,9 +583,9 @@
     var cal = RADAR.calibration;
     return h('section', { class: 'panel model' },
       h('h2', { text: 'How implied value is computed' }),
-      h('p', null, 'There is no flat house multiple. The snapshot itself contains ', h('b', { text: cal.global_peers + ' protocols that already trade' }), ' (a market cap is recorded; centralised exchanges are set aside, since an exchange token against exchange TVL prices nothing else). For each category, the model takes the ', h('b', { text: 'median market-cap-to-TVL ratio' }), ' of that category’s traded protocols and prices its pre-token protocols at that multiple of their own TVL. A median, so one freak ratio moves nothing. A category with fewer than ', h('b', { text: cal.shrink_threshold + ' traded peers' }), ' is thin, so its median is ', h('b', { text: 'shrunk toward the global median' }), ' of ', h('b', { text: multipleLabel(cal.global_multiple) }), ' with weight n/(n+' + cal.shrink_k + ') — a one-peer category moves the price only a seventh of the way. Every multiple is clamped to ', h('b', { text: multipleLabel(cal.multiple_floor) + '–' + multipleLabel(cal.multiple_cap) }), ' before use. Each row also carries a ', h('b', { text: 'confidence score' }), ': how many peers priced it and how tightly their multiples agree (IQR on a log scale).'),
+      h('p', null, 'There is no flat house multiple. The snapshot itself contains ', h('b', { text: cal.global_peers + ' protocols that already trade' }), ' (centralised exchanges set aside — an exchange token against exchange TVL prices nothing else). For each category, the model takes the ', h('b', { text: 'median market-cap-to-TVL ratio' }), ' of that category’s traded protocols and prices its pre-token protocols at that multiple of their own TVL. A median, so one freak ratio moves nothing. A category with fewer than ', h('b', { text: cal.shrink_threshold + ' traded peers' }), ' is thin, so its median is ', h('b', { text: 'shrunk toward the global median' }), ' of ', h('b', { text: multipleLabel(cal.global_multiple) }), ' with weight n/(n+' + cal.shrink_k + '). Every multiple is clamped to ', h('b', { text: multipleLabel(cal.multiple_floor) + '–' + multipleLabel(cal.multiple_cap) }), ' before use. Each row also carries a ', h('b', { text: 'confidence score' }), ' (how many peers priced it, and how tightly their multiples agree — IQR on a log scale) and a ', h('b', { text: 'value range' }), ': its own TVL and factors re-priced at its peer group’s first and third quartile multiples — the pooled quartiles where the group is too thin to show a spread — so a thin group’s uncertainty is printed on the row, not hidden behind a point estimate. The detail view names the traded peers nearest in TVL, so any multiple can be audited back to the protocols it came from.'),
       h('div', { class: 'formula', text: 'implied = round( tvl x category_multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )' }),
-      h('p', { text: 'Two adjustments follow. Growth: a protocol adding TVL is worth more than one bleeding it, so the seven-day change moves the estimate by up to half its (clamped) size. Maturity: a protocol that has run for years with no token has demonstrated the staying power a launch rewards, so the estimate ramps from ' + m.maturity_floor + 'x to ' + (m.maturity_floor + m.maturity_range) + 'x across ' + m.maturity_days + ' days of age; an unknown listing date counts as ' + m.unknown_age_days + ' days. The same function scores every row — no protocol name is special-cased, and every row of the board records the exact multiple it was priced with.' }),
+      h('p', { text: 'Two adjustments follow. Growth: a protocol adding TVL is worth more than one bleeding it, so the seven-day change moves the estimate by up to half its (clamped) size. Maturity: a protocol that has run for years with no token has demonstrated the staying power a launch rewards, so the estimate ramps from ' + m.maturity_floor + 'x to ' + (m.maturity_floor + m.maturity_range) + 'x across ' + m.maturity_days + ' days of age; an unknown listing date counts as ' + m.unknown_age_days + ' days. One function scores every row — no name is special-cased — and every row records the exact multiple it was priced with.' }),
       h('h3', { text: 'The calibration, from this snapshot' }),
       calibrationGrid(),
       h('h3', { text: 'What the board covers' }),
@@ -613,21 +593,26 @@
         h('li', null, h('b', { text: 'Watchlist: ' }), RADAR.watchlist_size + ' protocols at or above $' + Math.round(RADAR.floor_usd / 1e6) + 'M TVL with no token on record, none of them a wrapped, staked or bridged product or a versioned pool of another protocol. Every one is on the board.'),
         h('li', null, h('b', { text: 'Early radar: ' }), RADAR.early_size + ' more pre-token protocols beyond the watchlist, held to the same definition, down to the snapshot’s own $5M inclusion floor — together the board ranks every rankable pre-token protocol in the snapshot.'),
         h('li', null, h('b', { text: 'Tiers: ' }), 'S (Prime) at $1B+ implied, A (Strong) at $250M+, B (Established) at $50M+, C (Emerging) at $10M+, D (Speculative) below.'),
-        h('li', null, h('b', { text: 'Farm plans: ' }), 'each row’s plan is generated from its category and chains — the two core actions are the ones that category’s mechanics reward, with the capital, hold and weekly cadence its size and age call for. No token is announced for any of them; a plan is a way to be a genuine user early, not a promise of a reward.')
+        h('li', null, h('b', { text: 'Farm plans: ' }), 'each row’s plan is generated from its category and chains — the two core actions are the ones that category’s mechanics reward, with the capital, hold and cadence its size and age call for, plus a monthly review step naming the only two triggers worth acting on. No token is announced for any of them; a plan is a way to be a genuine user early, not a promise of a reward.')
       )
     );
   }
 
-  // --- 6. detail dialog and the render loop --------------------------------------
-
+  // 6. detail dialog and render loop
   var detailDialog = h('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
   detailDialog.addEventListener('close', function () { view.selected = null; syncHash(); draw(); });
+
+  /** The calibration entry for a row's category, if the snapshot priced that category. */
+  function categoryEntry(row) {
+    var found = null;
+    RADAR.calibration.categories.forEach(function (c) { if (c.category === row.category) found = c; });
+    return found;
+  }
 
   /** Explain, for one row, where its multiple came from: full median, shrunk median, or the global fallback. */
   function peerNote(row) {
     var cal = RADAR.calibration;
-    var entry = null;
-    cal.categories.forEach(function (c) { if (c.category === row.category) entry = c; });
+    var entry = categoryEntry(row);
     if (entry && entry.peers >= cal.shrink_threshold) {
       return 'Median market cap / TVL of the ' + entry.peers + ' traded ' + row.category + ' protocols in this snapshot, applied in full.';
     }
@@ -653,6 +638,37 @@
     return h('li', null, h('b', { text: action }), h('span', { class: 'cost', text: tail }));
   }
 
+  /** The peers section: the traded protocols behind the row's multiple, nearest in TVL first. */
+  function peersSection(row) {
+    var peers = row.peers || [];
+    if (peers.length === 0) return null;
+    var entry = categoryEntry(row);
+    var groupName = entry ? 'the ' + row.peer_count + ' traded ' + (row.category || '') + ' peers' : 'the pooled set of ' + row.peer_count + ' traded protocols';
+    var tbody = h('tbody');
+    peers.forEach(function (peer) {
+      tbody.appendChild(h('tr', null,
+        h('td', { text: peer.name }),
+        h('td', { class: 'num', text: money(peer.mcap_usd) }),
+        h('td', { class: 'num', text: money(peer.tvl_usd) }),
+        h('td', { class: 'num', text: multipleLabel(peer.multiple) })
+      ));
+    });
+    return h('section', { class: 'detail-section' },
+      h('h3', { text: 'The peers behind the multiple' }),
+      h('p', { class: 'why-line', text: 'This row was priced from ' + groupName + ' in the snapshot. The ' + (peers.length === 1 ? 'peer' : peers.length + ' peers') + ' nearest to it in TVL:' }),
+      h('table', { class: 'peers' },
+        h('thead', null, h('tr', null,
+          h('th', { scope: 'col', text: 'Traded peer' }),
+          h('th', { scope: 'col', class: 'numh', text: 'Market cap' }),
+          h('th', { scope: 'col', class: 'numh', text: 'TVL' }),
+          h('th', { scope: 'col', class: 'numh', text: 'Mcap / TVL' })
+        )),
+        tbody
+      ),
+      h('p', { class: 'why-line', text: 'Their median — after the shrinkage the equation above describes — is the multiple this row was priced with. Every figure is the snapshot’s own; nothing is looked up live.' })
+    );
+  }
+
   function showDetail(slug) {
     var row = RADAR.rows.filter(function (r) { return r.slug === slug; })[0];
     if (!row) return;
@@ -660,6 +676,7 @@
     syncHash();
     var m = RADAR.model;
     var tier = valueTier(row);
+    var range = row.value_range || { low: row.implied_value_usd, high: row.implied_value_usd };
     var growthPct = Math.min(m.growth_cap, Math.max(m.growth_floor, row.change_7d === null ? 0 : row.change_7d));
     var recomputed = recomputeImplied(row);
     detailDialog.textContent = '';
@@ -681,7 +698,7 @@
         h('div', { class: 'stat' }, h('span', { text: 'TVL' }), h('b', { class: 'num', text: money(row.tvl_usd) })),
         h('div', { class: 'stat' }, h('span', { text: 'Implied value' }), h('b', { class: 'num', text: money(row.implied_value_usd) })),
         h('div', { class: 'stat' }, h('span', { text: '7d change' }), h('b', { class: 'num ' + (row.change_7d !== null && row.change_7d >= 0 ? 'pos' : 'neg'), text: pctChange(row.change_7d) })),
-        h('div', { class: 'stat' }, h('span', { text: 'Age tokenless' }), h('b', { class: 'num', text: ageLabel(row.age_days) + (row.listed_at ? '' : '') }))
+        h('div', { class: 'stat' }, h('span', { text: 'Age tokenless' }), h('b', { class: 'num', text: ageLabel(row.age_days) }))
       )
     ));
     detailDialog.appendChild(h('section', { class: 'detail-section' },
@@ -694,15 +711,18 @@
         h('div', { class: 'row total' },
           h('div', null, h('span', { text: '= Implied value' }), h('span', { class: 'why', text: 'What a token launch at peer valuations would imply. An estimate, not a price.' })),
           h('b', { class: 'num', text: money(row.implied_value_usd) })
-        )
+        ),
+        equationRow('Value range (peer quartiles)', money(range.low) + ' – ' + money(range.high), 'The same TVL and factors at the peer group’s first and third quartile multiples' + (categoryEntry(row) && row.peer_count >= 4 ? '.' : ' — the pooled quartiles, because this group is too thin to show a spread of its own.') + ' A wide range is the model saying its group disagrees; the point value above always sits inside it.')
       ),
       h('div', { class: 'confbox' },
         h('div', { class: 'confhead' }, h('span', { text: 'Confidence' }), h('b', { text: row.confidence + ' / 100 · ' + confidenceTier(row.confidence) })),
         h('div', { class: 'meter', 'aria-hidden': 'true' }, h('i', { style: 'width:' + row.confidence + '%' })),
         h('p', { class: 'why', text: 'From ' + row.peer_count + ' traded peer' + (row.peer_count === 1 ? '' : 's') + ' in this category and how tightly their multiples agree. Deeper, tighter peer groups score higher.' })
       ),
-      h('p', { class: 'verify', html: null }, 'This page recomputes the row from the snapshot figures as ', h('b', { text: money(recomputed) }), recomputed === row.implied_value_usd ? ' — the same number board.json carries.' : ' — which differs from the board: the data would be stale.')
+      h('p', { class: 'verify' }, 'This page recomputes the row from the snapshot figures as ', h('b', { text: money(recomputed) }), recomputed === row.implied_value_usd ? ' — the same number board.json carries.' : ' — which differs from the board: the data would be stale.')
     ));
+    var peersNode = peersSection(row);
+    if (peersNode) detailDialog.appendChild(peersNode);
     var steps = buildFarmPlan(row);
     var totals = planTotals(row);
     detailDialog.appendChild(h('section', { class: 'detail-section' },

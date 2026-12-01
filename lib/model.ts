@@ -1,4 +1,4 @@
-// Token Radar — pricing model (round 3 internals).
+// Token Radar — pricing model (round 4 internals).
 //
 // Pipeline overview
 // -----------------
@@ -10,6 +10,12 @@
 // pre-token protocol that satisfies the same eligibility definition the
 // watchlist itself was drawn with. Protocols that already trade stay out of
 // the ranking; they are reported separately at the market's own values.
+//
+// Round 4 adds two things to every row, both computed from the same peer
+// group that priced it: the traded peers nearest in TVL, named with their
+// own figures (so a reader can audit the multiple), and a value range —
+// the same TVL and factors re-priced at the peer group's first and third
+// quartile multiples, so the point estimate never travels alone.
 //
 // How a pre-token protocol gets a value
 // -------------------------------------
@@ -78,7 +84,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** Version label shown by the dashboard and quoted by the rules. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** Minimum traded peers for a category to appear in calibration at all. */
 export const MIN_PEERS = 3;
@@ -138,6 +144,20 @@ export interface Calibration {
   categories: CategoryMultiple[];
 }
 
+/** One traded protocol that can price others: its identity and its own figures. */
+export interface PeerRecord {
+  name: string;
+  mcap_usd: number;
+  tvl_usd: number;
+  multiple: number;
+}
+
+/** Inclusive USD range: a row's implied value re-priced at its peer group's quartiles. */
+export interface ValueRange {
+  low: number;
+  high: number;
+}
+
 /** One ranked board row (the board.json shape). */
 export interface BoardRow {
   rank: number;
@@ -154,6 +174,8 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  value_range: ValueRange;
+  peers: PeerRecord[];
   peer_count: number;
   peer_multiple: number;
   multiple_used: number;
@@ -185,6 +207,8 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  value_range: ValueRange;
+  peers: PeerRecord[];
   base_multiple: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -399,6 +423,11 @@ export interface Pricing {
   peerMultiple: number;
   multipleUsed: number;
   confidence: number;
+  /** Quartiles of the group that priced the row (its category's, or the pooled set's). */
+  groupQ1: number;
+  groupQ3: number;
+  /** True when the pooled set priced the row because its category has no traded peers. */
+  fallback: boolean;
 }
 
 /** Log-scale spread of the pooled peer ratios; 1 when the quartiles cannot define one. */
@@ -439,16 +468,101 @@ export function pricingFor(protocol: SnapshotProtocol, calibration: Calibration)
       peerMultiple: calibration.global_multiple,
       multipleUsed: calibration.global_multiple,
       confidence: confidenceFor(calibration.global_peers, calibration.global_q1, calibration.global_q3, true, logSpread),
+      groupQ1: calibration.global_q1,
+      groupQ3: calibration.global_q3,
+      fallback: true,
     };
   }
   const n = entry.peers;
   const used = n >= SHRINK_THRESHOLD ? entry.multiple : shrinkTowardsGlobal(entry, calibration);
-  return { peerCount: n, peerMultiple: entry.multiple, multipleUsed: used, confidence: confidenceFor(n, entry.q1, entry.q3, false, logSpread) };
+  return {
+    peerCount: n,
+    peerMultiple: entry.multiple,
+    multipleUsed: used,
+    confidence: confidenceFor(n, entry.q1, entry.q3, false, logSpread),
+    groupQ1: entry.q1,
+    groupQ3: entry.q3,
+    fallback: false,
+  };
 }
 
 /** Convenience accessor: only the multiple a protocol would be priced with. */
 export function multipleFor(protocol: SnapshotProtocol, calibration: Calibration): number {
   return pricingFor(protocol, calibration).multipleUsed;
+}
+
+// ---------------------------------------------------------------------------
+// Named peers and the value range — the audit trail behind each multiple
+// ---------------------------------------------------------------------------
+
+/** Traded peers grouped the way calibration groups them: one pooled list, one list per category. */
+export interface PeerGroups {
+  pooled: PeerRecord[];
+  perCategory: Map<string, PeerRecord[]>;
+}
+
+/**
+ * Collect the peer records behind the calibration ratios. The inclusion rule
+ * is phase 1's own — trades (positive market cap), positive TVL, not a
+ * centralised exchange — so the named peers are exactly the protocols whose
+ * ratios the calibration summarised, never a second, different set.
+ */
+export function collectPeers(snapshot: Snapshot): PeerGroups {
+  const groups: PeerGroups = { pooled: [], perCategory: new Map() };
+  for (const p of snapshot.protocols) {
+    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
+    if (p.category === 'CEX') continue;
+    const record: PeerRecord = { name: p.name, mcap_usd: p.mcap_usd, tvl_usd: p.tvl_usd, multiple: to6(p.mcap_usd / p.tvl_usd) };
+    groups.pooled.push(record);
+    if (p.category === null) continue;
+    const bucket = groups.perCategory.get(p.category);
+    if (bucket === undefined) groups.perCategory.set(p.category, [record]);
+    else bucket.push(record);
+  }
+  return groups;
+}
+
+/** Up to `limit` peers of one group, nearest to `tvl` on a log scale (name breaks ties). */
+export function nearestPeers(group: PeerRecord[], tvl: number, limit: number): PeerRecord[] {
+  const target = Math.log(Math.max(1, tvl));
+  const distance = (r: PeerRecord) => Math.abs(Math.log(Math.max(1, r.tvl_usd)) - target);
+  return [...group]
+    .sort((a, b) => distance(a) - distance(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .slice(0, limit);
+}
+
+/** The peer group that priced a protocol: its category's peers, or the pooled set on fallback. */
+function pricingGroup(p: SnapshotProtocol, groups: PeerGroups): PeerRecord[] {
+  if (p.category !== null) {
+    const bucket = groups.perCategory.get(p.category);
+    if (bucket !== undefined && bucket.length > 0) return bucket;
+  }
+  return groups.pooled;
+}
+
+/**
+ * A row's value range: its own TVL and factors, re-priced at the first and
+ * third quartile multiples of the group that priced it — the group's own
+ * quartiles when the group is deep enough to show a spread, the pooled
+ * quartiles otherwise. The quartile ratios are applied to the multiple
+ * actually used (post-shrinkage), so the point value always sits inside
+ * its range.
+ */
+export function valueRange(tvl: number, pricing: Pricing, calibration: Calibration, growthMult: number, maturityMult: number, implied: number): ValueRange {
+  let lowRatio: number;
+  let highRatio: number;
+  if (!pricing.fallback && pricing.peerCount >= 4 && pricing.peerMultiple > 0 && pricing.groupQ1 > 0 && pricing.groupQ3 > pricing.groupQ1) {
+    lowRatio = pricing.groupQ1 / pricing.peerMultiple;
+    highRatio = pricing.groupQ3 / pricing.peerMultiple;
+  } else {
+    lowRatio = calibration.global_multiple > 0 ? calibration.global_q1 / calibration.global_multiple : 1;
+    highRatio = calibration.global_multiple > 0 ? calibration.global_q3 / calibration.global_multiple : 1;
+  }
+  const lowMultiple = bandLimit(pricing.multipleUsed * Math.min(1, lowRatio));
+  const highMultiple = bandLimit(pricing.multipleUsed * Math.max(1, highRatio));
+  const low = Math.min(implied, Math.max(1, Math.round(tvl * lowMultiple * growthMult * maturityMult)));
+  const high = Math.max(implied, Math.round(tvl * highMultiple * growthMult * maturityMult));
+  return { low, high };
 }
 
 // ---------------------------------------------------------------------------
@@ -688,13 +802,6 @@ const CORE_RULES: CoreRule[] = [
     ],
   },
   {
-    matches: anyNeedle('insurance'),
-    build: (p, capital, chain, gas) => [
-      { text: `Buy $${capital} of cover from ${p.name} on ${chain} against a position you genuinely hold — a lending deposit or LP position — for the longest term it offers at that size.`, cost: `the cover premium on $${capital}, typically a few dollars a month`, time: '15 minutes to set up' },
-      { text: `Renew the cover when it lapses rather than letting it expire, so the wallet shows continuous protected usage of ${p.name} across more than one period.`, cost: 'the renewal premium', time: '10 minutes per renewal' },
-    ],
-  },
-  {
     matches: anyNeedle('stable', 'algo'),
     build: (p, capital, chain, gas) => [
       { text: `Mint or deposit $${capital} through ${p.name} on ${chain} to hold its stable asset (or the staked form of it), using the protocol's own mint page rather than only buying on an exchange.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
@@ -706,13 +813,6 @@ const CORE_RULES: CoreRule[] = [
     build: (p, capital, chain, gas) => [
       { text: `Bridge $${capital} of USDC from ${chain} to a second chain ${p.name} supports, then bridge a smaller amount back a week later, so the wallet has genuine two-way crossings rather than a single hop.`, cost: `$${capital} moved and a few dollars of bridge fees`, time: '20 minutes per crossing' },
       { text: `After each crossing, use the bridged funds in one app on the destination chain — a swap or a deposit — before moving on, which is the behaviour bridges say they reward when they launch.`, cost: 'about $2 of gas per use', time: '10 minutes per crossing' },
-    ],
-  },
-  {
-    matches: anyNeedle('index'),
-    build: (p, capital, chain, gas) => [
-      { text: `Buy $${capital} of ${p.name}'s index token on ${chain} through its own mint page if it has one, and hold the token in the minting wallet.`, cost: `$${capital} of capital and ${gas}`, time: '15 minutes to set up' },
-      { text: `Add a small top-up each month rather than trading in and out, so the wallet shows the steady holding pattern index products are built for.`, cost: 'about $25 per top-up', time: '10 minutes a month' },
     ],
   },
   {
@@ -793,12 +893,27 @@ function rationaleStep(p: SnapshotProtocol, chain: string): FarmStep {
 }
 
 /**
- * Assemble one protocol's six-step plan in order:
+ * The monthly review step: two exit/act triggers and a standing instruction
+ * to leave the position alone otherwise. Farming folklore rewards churn;
+ * what a launch can actually verify is an unbroken, dated position, so the
+ * plan says so in as many words.
+ */
+function reviewStep(p: SnapshotProtocol): FarmStep {
+  return {
+    text: `Review the position on the first day of each month and act on two triggers only: if ${p.name} announces a token, a points programme or a snapshot, follow the steps its own page publishes within a week; if its TVL has fallen by more than a third since you entered, or the app is being wound down, withdraw in an orderly way instead of riding it to zero. Every other month, leave the position exactly as it is — extra transactions are not extra credit.`,
+    cost: 'nothing unless a trigger fires',
+    time: '10 minutes a month',
+  };
+}
+
+/**
+ * Assemble one protocol's seven-step plan in order:
  *   1 setup/safety (carrying the totals from `farmTotals`)
  *   2-3 the category's core actions
  *   4 weekly cadence across the hold (with a multi-chain note when relevant)
  *   5 rationale
- *   6 claim/record-keeping
+ *   6 monthly review: the two triggers that justify touching the position
+ *   7 claim/record-keeping
  * Everything derives from the protocol's own record — category, chains, TVL
  * and age — never from a per-name lookup.
  */
@@ -821,6 +936,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
     time: `${hold} days, 10 minutes a week`,
   });
   steps.push(rationaleStep(p, chain));
+  steps.push(reviewStep(p));
   steps.push({
     text: `Before you withdraw, open ${p.name}'s own points or rewards page and claim only from the link it publishes — never from a search result or a message — then write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
     cost: 'no fee to check, and never pay to claim',
@@ -874,10 +990,12 @@ interface ScoredProtocol {
   multiple: number;
   pricing: Pricing;
   totals: FarmTotals;
+  range: ValueRange;
+  peers: PeerRecord[];
 }
 
-/** Scoring stage for one protocol: price it, value it, total its farm plan. */
-function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, model: ModelConstants, calibration: Calibration): ScoredProtocol {
+/** Scoring stage for one protocol: price it, value it, range it, name its peers, total its farm plan. */
+function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, model: ModelConstants, calibration: Calibration, groups: PeerGroups): ScoredProtocol {
   const pricing = pricingFor(p, calibration);
   const rowModel = { ...model, base_multiple: pricing.multipleUsed };
   const valued = impliedValue(p, snapshot.as_of, rowModel);
@@ -891,6 +1009,8 @@ function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, model: ModelCons
     multiple: pricing.multipleUsed,
     pricing,
     totals: farmTotals(p, valued.age),
+    range: valueRange(p.tvl_usd, pricing, calibration, valued.growthMult, valued.maturityMult, valued.implied),
+    peers: nearestPeers(pricingGroup(p, groups), p.tvl_usd, 4),
   };
 }
 
@@ -911,6 +1031,8 @@ function toBoardRow(s: ScoredProtocol, rank: number): BoardRow {
     token_status: 'pre-token',
     age_days: s.age,
     implied_value_usd: s.implied,
+    value_range: s.range,
+    peers: s.peers,
     peer_count: s.pricing.peerCount,
     peer_multiple: s.pricing.peerMultiple,
     multiple_used: s.pricing.multipleUsed,
@@ -933,9 +1055,10 @@ function toBoardRow(s: ScoredProtocol, rank: number): BoardRow {
 /** Build the ranked board: select, score, sort by implied value (slug breaks ties), assign ranks. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const calibration = calibrate(snapshot);
+  const groups = collectPeers(snapshot);
   const chosen = selectBoardProtocols(snapshot);
   const scored: ScoredProtocol[] = [];
-  for (const p of chosen.values()) scored.push(scoreProtocol(p, snapshot, model, calibration));
+  for (const p of chosen.values()) scored.push(scoreProtocol(p, snapshot, model, calibration, groups));
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => toBoardRow(s, i + 1));
 }
@@ -969,6 +1092,8 @@ export function radarRow(row: BoardRow, onWatchlist: boolean): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    value_range: row.value_range,
+    peers: row.peers,
     base_multiple: row.model.base_multiple,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,

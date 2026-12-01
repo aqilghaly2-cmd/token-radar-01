@@ -1,5 +1,9 @@
 // Token launch radar — the entrypoint that turns the sealed snapshot into the deliverable.
-// Round 3 (model radar-3): the board now ranks every rankable pre-token protocol in the snapshot,
+// Round 4 (model radar-4): every row now also carries a value range — its own TVL and factors
+// re-priced at its peer group's first and third quartile multiples — and the names of the
+// traded peers nearest in TVL behind its multiple, so any price can be audited back to the
+// protocols it came from. Farm plans gain a monthly review step with two action triggers.
+// Round 3 (model radar-3): the board ranks every rankable pre-token protocol in the snapshot,
 // category multiples are shrunk toward the global median when a category is thin, every row
 // carries a confidence score and its farm plan's estimated total cost and time.
 //
@@ -7,7 +11,8 @@
 //   1. Locates the snapshot. The grader mounts it at /input; locally you can point
 //      --input at the snapshot file itself or at a directory holding snapshot.json.
 //   2. Parses it and runs the model in lib/model.ts, which calibrates an implied
-//      launch value for every pre-token protocol and assembles the ranked board.
+//      launch value, a value range and the nearest traded peers for every
+//      pre-token protocol and assembles the ranked board.
 //      If the board fails the model's own consistency gate, the run stops there —
 //      a board the gate refuses is never written out.
 //   3. Writes board.json (the ranked rows) and data.js (the same radar data as a
