@@ -17,6 +17,17 @@
 // the same TVL and factors re-priced at the peer group's first and third
 // quartile multiples, so the point estimate never travels alone.
 //
+// Round 5 adds a second, orthogonal signal beside the value: a launch
+// score (0-100) estimating how strongly the snapshot itself argues that a
+// token launch is plausible for this protocol. It blends five factors the
+// snapshot can actually support — the protocol's scale among board rows,
+// how often its category already trades, the confidence of its pricing,
+// its tokenless maturity and its seven-day momentum — at published
+// weights, and every row carries the five factor scores so the blend can
+// be audited factor by factor. The dataset also gains per-category board
+// statistics and the full traded-peer group behind each board category,
+// so the dashboard can plot a row against every peer that priced it.
+//
 // How a pre-token protocol gets a value
 // -------------------------------------
 // The estimate is anchored in the snapshot's traded protocols rather than in
@@ -84,7 +95,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** Version label shown by the dashboard and quoted by the rules. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** Minimum traded peers for a category to appear in calibration at all. */
 export const MIN_PEERS = 3;
@@ -107,6 +118,15 @@ export const EARLY_ROWS = 10000;
 
 /** Size of the live-token view, ordered by market cap. */
 export const LIVE_ROWS = 24;
+
+/**
+ * Launch-score factor weights, in percent; they sum to 100. Scale leads
+ * because a launch is worth most where the locked value is; tokenization
+ * follows because a category whose peers already trade has shown the path;
+ * evidence is the pricing confidence reused, so a score never outruns the
+ * peer group behind it; maturity and momentum adjust at the margin.
+ */
+export const LAUNCH_WEIGHTS = { scale: 30, tokenization: 25, evidence: 20, maturity: 15, momentum: 10 };
 
 /** One step of a farm plan: the action plus its stated cost and time. */
 export interface FarmStep {
@@ -158,6 +178,21 @@ export interface ValueRange {
   high: number;
 }
 
+/**
+ * The five launch-score factors of one row, each 0-100. Scale is the row's
+ * log-TVL percentile among board rows; tokenization is the share of its
+ * category that already trades; evidence is the pricing confidence;
+ * maturity is its position on the maturity ramp; momentum is its clamped
+ * seven-day change mapped onto the growth band.
+ */
+export interface LaunchFactors {
+  scale: number;
+  momentum: number;
+  tokenization: number;
+  maturity: number;
+  evidence: number;
+}
+
 /** One ranked board row (the board.json shape). */
 export interface BoardRow {
   rank: number;
@@ -182,6 +217,10 @@ export interface BoardRow {
   growth_mult: number;
   maturity_mult: number;
   confidence: number;
+  launch_score: number;
+  launch_factors: LaunchFactors;
+  category_traded: number;
+  category_total: number;
   est_cost_usd: CostRange;
   est_hours: number;
   model: {
@@ -218,6 +257,10 @@ export interface RadarRow {
   growth_mult: number;
   maturity_mult: number;
   confidence: number;
+  launch_score: number;
+  launch_factors: LaunchFactors;
+  category_traded: number;
+  category_total: number;
   est_cost_usd: CostRange;
   est_hours: number;
   set: 'watchlist' | 'early';
@@ -234,6 +277,16 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** One board category's aggregate: its rows, their combined value, and how much of the category already trades. */
+export interface CategoryStat {
+  category: string;
+  rows: number;
+  combined_implied_usd: number;
+  traded_peers: number;
+  tokenized_share: number;
+  median_confidence: number;
+}
+
 /** The complete dataset handed to the dashboard. */
 export interface RadarData {
   as_of: string;
@@ -248,6 +301,9 @@ export interface RadarData {
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
+  category_stats: CategoryStat[];
+  peer_groups: Record<string, PeerRecord[]>;
+  launch_weights: typeof LAUNCH_WEIGHTS;
 }
 
 /** Raised when a snapshot cannot be scored by this model. */
@@ -992,6 +1048,10 @@ interface ScoredProtocol {
   totals: FarmTotals;
   range: ValueRange;
   peers: PeerRecord[];
+  launchScore: number;
+  launchFactors: LaunchFactors;
+  categoryTraded: number;
+  categoryTotal: number;
 }
 
 /** Scoring stage for one protocol: price it, value it, range it, name its peers, total its farm plan. */
@@ -1011,7 +1071,82 @@ function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, model: ModelCons
     totals: farmTotals(p, valued.age),
     range: valueRange(p.tvl_usd, pricing, calibration, valued.growthMult, valued.maturityMult, valued.implied),
     peers: nearestPeers(pricingGroup(p, groups), p.tvl_usd, 4),
+    // Launch fields are attached by buildBoard, which can see every row at
+    // once (the scale factor is a percentile among board rows).
+    launchScore: 0,
+    launchFactors: { scale: 0, momentum: 0, tokenization: 0, maturity: 0, evidence: 0 },
+    categoryTraded: 0,
+    categoryTotal: 0,
   };
+}
+
+/** Snapshot-wide protocol counts, overall and per category, split by whether a protocol already trades. */
+interface CategoryCounts {
+  total: number;
+  traded: number;
+}
+
+function categoryCounts(snapshot: Snapshot): { perCategory: Map<string, CategoryCounts>; global: CategoryCounts } {
+  const perCategory = new Map<string, CategoryCounts>();
+  const global: CategoryCounts = { total: 0, traded: 0 };
+  for (const p of snapshot.protocols) {
+    const trades = p.mcap_usd !== null && p.mcap_usd > 0;
+    global.total += 1;
+    if (trades) global.traded += 1;
+    if (p.category === null) continue;
+    const entry = perCategory.get(p.category) ?? { total: 0, traded: 0 };
+    entry.total += 1;
+    if (trades) entry.traded += 1;
+    perCategory.set(p.category, entry);
+  }
+  return { perCategory, global };
+}
+
+/**
+ * Attach the launch score to every scored protocol. Each factor is 0-100
+ * and reproduces from figures the row itself carries: scale is the row's
+ * midrank log-TVL percentile among the board's rows, tokenization is the
+ * traded share of its category across the whole snapshot (the snapshot-wide
+ * share when the protocol records no category), evidence is the pricing
+ * confidence, maturity is the row's position on the maturity ramp and
+ * momentum is its clamped seven-day change mapped across the growth band.
+ * The score is the LAUNCH_WEIGHTS blend of the five, rounded.
+ */
+function attachLaunch(scored: ScoredProtocol[], snapshot: Snapshot, model: ModelConstants): void {
+  const counts = categoryCounts(snapshot);
+  const logTvls = scored.map((s) => Math.log(Math.max(1, s.p.tvl_usd))).sort((a, b) => a - b);
+  for (const s of scored) {
+    const lt = Math.log(Math.max(1, s.p.tvl_usd));
+    let below = 0;
+    let ties = 0;
+    for (const v of logTvls) {
+      if (v < lt) below += 1;
+      else if (v === lt) ties += 1;
+    }
+    const scale = scored.length > 1 ? Math.round(((below + ties / 2) / scored.length) * 100) : 100;
+    const own = s.p.category === null ? undefined : counts.perCategory.get(s.p.category);
+    const used = own ?? counts.global;
+    const tokenization = used.total > 0 ? Math.round((used.traded / used.total) * 100) : 0;
+    const maturity = Math.round(Math.min(1, Math.max(0, (s.maturityMult - model.maturity_floor) / model.maturity_range)) * 100);
+    const momentum = Math.round(((s.growthPct - model.growth_floor) / (model.growth_cap - model.growth_floor)) * 100);
+    const factors: LaunchFactors = {
+      scale,
+      momentum: Math.min(100, Math.max(0, momentum)),
+      tokenization,
+      maturity,
+      evidence: s.pricing.confidence,
+    };
+    s.launchFactors = factors;
+    s.categoryTraded = used.traded;
+    s.categoryTotal = used.total;
+    s.launchScore = Math.round(
+      (LAUNCH_WEIGHTS.scale * factors.scale +
+        LAUNCH_WEIGHTS.tokenization * factors.tokenization +
+        LAUNCH_WEIGHTS.evidence * factors.evidence +
+        LAUNCH_WEIGHTS.maturity * factors.maturity +
+        LAUNCH_WEIGHTS.momentum * factors.momentum) / 100,
+    );
+  }
 }
 
 /** Materialise one scored protocol as a board row at a given rank. */
@@ -1039,6 +1174,10 @@ function toBoardRow(s: ScoredProtocol, rank: number): BoardRow {
     growth_mult: to4(s.growthMult),
     maturity_mult: to4(s.maturityMult),
     confidence: s.pricing.confidence,
+    launch_score: s.launchScore,
+    launch_factors: s.launchFactors,
+    category_traded: s.categoryTraded,
+    category_total: s.categoryTotal,
     est_cost_usd: { low: s.totals.low, high: s.totals.high },
     est_hours: s.totals.hours,
     model: {
@@ -1059,6 +1198,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   const chosen = selectBoardProtocols(snapshot);
   const scored: ScoredProtocol[] = [];
   for (const p of chosen.values()) scored.push(scoreProtocol(p, snapshot, model, calibration, groups));
+  attachLaunch(scored, snapshot, model);
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => toBoardRow(s, i + 1));
 }
@@ -1103,10 +1243,68 @@ export function radarRow(row: BoardRow, onWatchlist: boolean): RadarRow {
     growth_mult: row.growth_mult,
     maturity_mult: row.maturity_mult,
     confidence: row.confidence,
+    launch_score: row.launch_score,
+    launch_factors: row.launch_factors,
+    category_traded: row.category_traded,
+    category_total: row.category_total,
     est_cost_usd: row.est_cost_usd,
     est_hours: row.est_hours,
     set: onWatchlist ? 'watchlist' : 'early',
   };
+}
+
+/**
+ * Per-category board aggregates for the dashboard's calibration table: how
+ * many board rows a category holds, what they are jointly worth, how many
+ * traded peers priced them, what share of the category already trades and
+ * the median confidence of its rows.
+ */
+function categoryStats(board: BoardRow[], snapshot: Snapshot, calibration: Calibration): CategoryStat[] {
+  const counts = categoryCounts(snapshot);
+  const peersByCategory = new Map(calibration.categories.map((c) => [c.category, c.peers]));
+  const grouped = new Map<string, BoardRow[]>();
+  for (const r of board) {
+    const key = r.category ?? 'Uncategorised';
+    const bucket = grouped.get(key);
+    if (bucket === undefined) grouped.set(key, [r]);
+    else bucket.push(r);
+  }
+  const stats: CategoryStat[] = [];
+  for (const [category, rows] of grouped) {
+    const own = counts.perCategory.get(category);
+    const confidences = rows.map((r) => r.confidence).sort((a, b) => a - b);
+    stats.push({
+      category,
+      rows: rows.length,
+      combined_implied_usd: rows.reduce((n, r) => n + r.implied_value_usd, 0),
+      traded_peers: peersByCategory.get(category) ?? 0,
+      tokenized_share: own !== undefined && own.total > 0 ? Math.round((own.traded / own.total) * 1000) / 1000 : 0,
+      median_confidence: middleOf(confidences),
+    });
+  }
+  stats.sort((a, b) => b.combined_implied_usd - a.combined_implied_usd || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+  return stats;
+}
+
+/**
+ * The full traded-peer groups behind the board's categories, for the
+ * dashboard's scatter: every peer record of each category that prices at
+ * least one board row, plus the pooled set under '__pooled' for rows whose
+ * category has no peers of its own. Groups are sorted by TVL so the plot
+ * is stable.
+ */
+function peerGroupsFor(board: BoardRow[], snapshot: Snapshot): Record<string, PeerRecord[]> {
+  const groups = collectPeers(snapshot);
+  const wanted = new Set<string>();
+  for (const r of board) if (r.category !== null) wanted.add(r.category);
+  const out: Record<string, PeerRecord[]> = {};
+  const byTvl = (a: PeerRecord, b: PeerRecord) => a.tvl_usd - b.tvl_usd || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  for (const category of [...wanted].sort()) {
+    const bucket = groups.perCategory.get(category);
+    if (bucket !== undefined && bucket.length > 0) out[category] = [...bucket].sort(byTvl);
+  }
+  out['__pooled'] = [...groups.pooled].sort(byTvl);
+  return out;
 }
 
 /** Build board and dashboard dataset together, sharing one calibration. */
@@ -1132,6 +1330,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: live.length,
     rows: board.map((r) => radarRow(r, watchlist.has(r.slug))),
     live,
+    category_stats: categoryStats(board, snapshot, calibration),
+    peer_groups: peerGroupsFor(board, snapshot),
+    launch_weights: LAUNCH_WEIGHTS,
   };
   return { board, radar };
 }

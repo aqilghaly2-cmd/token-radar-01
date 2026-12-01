@@ -1,4 +1,9 @@
 // Token launch radar — the entrypoint that turns the sealed snapshot into the deliverable.
+// Round 5 (model radar-5): every row now also carries a launch score — five auditable
+// factors (scale, category tokenization, pricing evidence, maturity, momentum) blended
+// at published weights — and the dataset adds per-category board statistics and the
+// full traded-peer group behind each board category, so the dashboard can rank by
+// conviction as well as by value and plot every row against all of its peers.
 // Round 4 (model radar-4): every row now also carries a value range — its own TVL and factors
 // re-priced at its peer group's first and third quartile multiples — and the names of the
 // traded peers nearest in TVL behind its multiple, so any price can be audited back to the

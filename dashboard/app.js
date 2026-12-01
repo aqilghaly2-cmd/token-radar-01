@@ -1,6 +1,10 @@
-// Token Radar dashboard (round 4). Everything rendered here comes from
+// Token Radar dashboard (round 5). Everything rendered here comes from
 // window.RADAR (data.js, written by main.ts) — no fetching, no network.
 // Round 4 adds each row's value range and its named traded peers.
+// Round 5 adds the launch score: a sortable column, conviction and mover
+// strips above the board, a five-factor breakdown in the detail view, a
+// scatter of every traded peer behind a row's category, and per-category
+// board statistics in the calibration table.
 (function () {
   'use strict';
 
@@ -59,6 +63,14 @@
     if (score >= 60) return 'High';
     if (score >= 40) return 'Medium';
     return 'Low';
+  }
+
+  /** Launch-score wording: Very strong from 70, Strong from 55, Moderate from 40, otherwise Early. */
+  function launchTier(score) {
+    if (score >= 70) return 'Very strong';
+    if (score >= 55) return 'Strong';
+    if (score >= 40) return 'Moderate';
+    return 'Early';
   }
 
   /** Board tier for an implied value, on the scale the model section states. */
@@ -264,6 +276,8 @@
     if (params.get('set')) view.set = params.get('set');
     if (params.get('conf')) view.conf = params.get('conf');
     if (params.get('tab')) view.tab = params.get('tab');
+    if (params.get('sort')) view.sort = params.get('sort');
+    if (params.get('dir')) view.dir = Number(params.get('dir')) < 0 ? -1 : 1;
   }
 
   function syncHash() {
@@ -274,6 +288,8 @@
     if (view.set !== 'all') params.set('set', view.set);
     if (view.conf !== 'all') params.set('conf', view.conf);
     if (view.tab !== 'board') params.set('tab', view.tab);
+    if (view.sort !== 'implied') params.set('sort', view.sort);
+    if (view.sort !== 'implied' && view.dir !== -1) params.set('dir', String(view.dir));
     if (view.selected) params.set('p', view.selected);
     var next = params.toString();
     if (next) window.history.replaceState(null, '', '#' + next);
@@ -304,6 +320,7 @@
     if (key === 'growth') return r.change_7d === null ? -Infinity : r.change_7d;
     if (key === 'ratio') return r.implied_value_usd / r.tvl_usd;
     if (key === 'conf') return r.confidence;
+    if (key === 'launch') return r.launch_score;
     return r.implied_value_usd;
   }
 
@@ -335,7 +352,7 @@
     return h('section', { class: 'lede' },
       h('div', null,
         h('h1', null, RADAR.watchlist_size + ' watchlist protocols with no token yet, ', h('span', { class: 'hl', text: 'ranked by what a launch could be worth' })),
-        h('p', { text: 'Every protocol here records no token. Each is priced at the median market-cap-to-TVL multiple of its own category, shrunk toward the global median when that category is thin, then adjusted for seven-day growth and for how long it has run tokenless. No value travels alone: each row also carries the range its peer group’s middle half spans, and its detail view names the traded peers behind the multiple. The watchlist (TVL at or above $' + Math.round(RADAR.floor_usd / 1e6) + 'M) is the floor; the board ranks every rankable pre-token protocol in the snapshot. Select any row for its arithmetic, its peers and its farm plan.' })
+        h('p', { text: 'Every protocol here records no token. Each is priced at the median market-cap-to-TVL multiple of its own category, shrunk toward the global median when that category is thin, then adjusted for seven-day growth and for how long it has run tokenless. No value travels alone: each row also carries the range its peer group’s middle half spans, and its detail view names the traded peers behind the multiple. Beside the value sits a second signal — a launch score, 0 to 100, blending how big the protocol is, how often its category already trades, how solid its pricing evidence is, its tokenless maturity and its seven-day momentum; its detail view shows all five factors. The watchlist (TVL at or above $' + Math.round(RADAR.floor_usd / 1e6) + 'M) is the floor; the board ranks every rankable pre-token protocol in the snapshot. Select any row for its arithmetic, its peers and its farm plan.' })
       ),
       h('div', { class: 'facts' },
         h('div', { class: 'fact' }, h('span', { text: 'Watchlist covered' }), h('b', { text: RADAR.watchlist_size + ' / ' + RADAR.watchlist_size })),
@@ -351,13 +368,44 @@
     var covered = RADAR.rows.filter(function (r) { return r.set === 'watchlist'; }).length;
     function stat(label, value) { return h('div', { class: 'mstat' }, h('span', { text: label }), h('b', { text: value })); }
     return h('section', { class: 'method' },
-      h('p', null, h('b', { text: 'How a value is made: ' }), 'implied value = TVL x peer multiple (shrunk toward the global median when a category has few traded peers) x growth factor x maturity factor. The whisker under each value is its range: the same arithmetic at the peer group’s first and third quartile multiples. Confidence scores how deep and tight the peer group behind each multiple is.'),
+      h('p', null, h('b', { text: 'How a value is made: ' }), 'implied value = TVL x peer multiple (shrunk toward the global median when a category has few traded peers) x growth factor x maturity factor. The whisker under each value is its range: the same arithmetic at the peer group’s first and third quartile multiples. Confidence scores how deep and tight the peer group behind each multiple is. The launch score answers the other question — how strongly the snapshot argues a launch is plausible — from five factors at fixed weights; sort by it, or open a row to see its factors.'),
       h('div', { class: 'mstats' },
         stat('Protocols ranked', String(RADAR.board_size)),
         stat('Watchlist covered', covered + ' / ' + RADAR.watchlist_size),
         stat('Categories calibrated', String(RADAR.calibration.categories.length)),
         stat('Median peer multiple', multipleLabel(RADAR.model.base_multiple))
       )
+    );
+  }
+
+  /** One insight strip: a labelled row of up to five protocol chips, each opening its detail view. */
+  function insightStrip(label, note, rows, render) {
+    if (rows.length === 0) return null;
+    return h('div', { class: 'strip' },
+      h('div', { class: 'strip-head' }, h('span', { class: 'strip-label', text: label }), h('span', { class: 'strip-note', text: note })),
+      h('div', { class: 'strip-chips' }, rows.map(function (r) {
+        return h('button', { type: 'button', class: 'pchip', onclick: function () { showDetail(r.slug); } }, render(r));
+      }))
+    );
+  }
+
+  /**
+   * The two insight strips above the board: highest conviction (the launch
+   * score's top five — the rows where the snapshot itself argues hardest
+   * for a launch) and top seven-day movers among substantial protocols.
+   * Both are computed from the rows on the page; nothing is looked up.
+   */
+  function insightStrips() {
+    var byLaunch = RADAR.rows.slice().sort(function (a, b) { return b.launch_score - a.launch_score || b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1); }).slice(0, 5);
+    var movers = RADAR.rows.filter(function (r) { return r.change_7d !== null && r.tvl_usd >= 50000000; })
+      .sort(function (a, b) { return (b.change_7d || 0) - (a.change_7d || 0) || (a.slug < b.slug ? -1 : 1); }).slice(0, 5);
+    return h('section', { class: 'strips', 'aria-label': 'Highlights' },
+      insightStrip('Highest conviction', 'top launch scores on the board', byLaunch, function (r) {
+        return [h('b', { text: r.name }), h('span', { class: 'pchip-score', text: r.launch_score + ' / 100' }), h('span', { class: 'pchip-sub', text: money(r.implied_value_usd) + ' implied' })];
+      }),
+      insightStrip('Top 7-day movers', 'TVL growth, protocols above $50M TVL', movers, function (r) {
+        return [h('b', { text: r.name }), h('span', { class: 'pchip-score pos', text: pctChange(r.change_7d) }), h('span', { class: 'pchip-sub', text: money(r.tvl_usd) + ' TVL' })];
+      })
     );
   }
 
@@ -470,6 +518,10 @@
       h('td', { class: 'num ' + growthClass, text: r.change_7d === null ? 'n/a' : pctChange(r.change_7d) }),
       valueCell(r, max, maxHigh),
       h('td', { class: 'num', text: (r.implied_value_usd / r.tvl_usd).toFixed(2) + 'x' }),
+      h('td', { class: 'num' }, h('div', { class: 'launchcell' },
+        h('span', { class: 'launchbar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + r.launch_score + '%' })),
+        h('span', { class: 'num', text: String(r.launch_score) })
+      )),
       h('td', { class: 'num' }, h('span', { class: 'conf conf-' + confidenceTier(r.confidence), text: r.confidence + ' · ' + confidenceTier(r.confidence) })),
       h('td', null, h('span', { class: 'badge tier tier-' + tier.letter, title: tier.name, text: tier.letter }))
     );
@@ -491,7 +543,7 @@
     return h('div', { class: 'panel' },
       h('div', { class: 'table-wrap' },
         h('table', null,
-          h('caption', { text: 'Pre-token protocols, strongest implied value first; the whisker under each value is its peer-quartile range. Select a row for its model breakdown, its named peers and its farm plan.' }),
+          h('caption', { text: 'Pre-token protocols, ' + ({ implied: 'strongest implied value first', launch: 'strongest launch score first', tvl: 'largest TVL first', growth: 'strongest seven-day growth first', conf: 'highest confidence first', ratio: 'highest implied-to-TVL first', name: 'in name order', rank: 'in board rank order' })[view.sort] + '; the whisker under each value is its peer-quartile range, and the launch score blends scale, category tokenization, evidence, maturity and momentum. Select a row for its model breakdown, its named peers and its farm plan.' }),
           h('thead', null, h('tr', null,
             columnHead('rank', 'Rank'),
             columnHead('name', 'Protocol'),
@@ -501,6 +553,7 @@
             columnHead('growth', '7d', true),
             columnHead('implied', 'Implied value', true),
             columnHead('ratio', 'Impl./TVL', true),
+            columnHead('launch', 'Launch score', true),
             columnHead('conf', 'Confidence', true),
             h('th', { scope: 'col', text: 'Tier' })
           )),
@@ -551,13 +604,19 @@
     RADAR.rows.forEach(function (r) { if (r.category) boardCats[r.category] = true; });
     var entries = cal.categories.filter(function (c) { return boardCats[c.category]; });
     entries.sort(function (a, b) { return b.peers - a.peers || (a.category < b.category ? -1 : 1); });
+    var statsByCat = {};
+    (RADAR.category_stats || []).forEach(function (s) { statsByCat[s.category] = s; });
     var tbody = h('tbody');
     entries.forEach(function (c) {
       var full = c.peers >= cal.shrink_threshold;
+      var st = statsByCat[c.category];
       tbody.appendChild(h('tr', null,
         h('td', { text: c.category }),
         h('td', { class: 'num', text: String(c.peers) }),
         h('td', { class: 'num', text: multipleLabel(c.multiple) }),
+        h('td', { class: 'num', text: st ? String(st.rows) : '0' }),
+        h('td', { class: 'num', text: st ? money(st.combined_implied_usd) : '—' }),
+        h('td', { class: 'num', text: st ? Math.round(st.tokenized_share * 100) + '%' : '—' }),
         h('td', { class: 'sub', text: full ? 'Category median, applied in full to its pre-token rows' : 'Thin group — its median is shrunk toward the global median, weight ' + c.peers + '/(' + c.peers + '+' + cal.shrink_k + ')' })
       ));
     });
@@ -565,6 +624,9 @@
       h('td', null, h('b', { text: 'All traded protocols (global median)' })),
       h('td', { class: 'num', text: String(cal.global_peers) }),
       h('td', { class: 'num', text: multipleLabel(cal.global_multiple) }),
+      h('td', { class: 'num', text: String(RADAR.board_size) }),
+      h('td', { class: 'num', text: money(RADAR.rows.reduce(function (n, r) { return n + r.implied_value_usd; }, 0)) }),
+      h('td', { class: 'num', text: '—' }),
       h('td', { class: 'sub', text: 'The shrinkage target for thin categories; applied outright where a category has no traded peers' })
     ));
     return h('table', null,
@@ -572,6 +634,9 @@
         h('th', { scope: 'col', text: 'Category' }),
         h('th', { scope: 'col', class: 'numh', text: 'Traded peers' }),
         h('th', { scope: 'col', class: 'numh', text: 'Median mcap / TVL' }),
+        h('th', { scope: 'col', class: 'numh', text: 'Board rows' }),
+        h('th', { scope: 'col', class: 'numh', text: 'Combined implied' }),
+        h('th', { scope: 'col', class: 'numh', text: 'Category traded' }),
         h('th', { scope: 'col', text: 'How it is used' })
       )),
       tbody
@@ -586,6 +651,10 @@
       h('p', null, 'There is no flat house multiple. The snapshot itself contains ', h('b', { text: cal.global_peers + ' protocols that already trade' }), ' (centralised exchanges set aside — an exchange token against exchange TVL prices nothing else). For each category, the model takes the ', h('b', { text: 'median market-cap-to-TVL ratio' }), ' of that category’s traded protocols and prices its pre-token protocols at that multiple of their own TVL. A median, so one freak ratio moves nothing. A category with fewer than ', h('b', { text: cal.shrink_threshold + ' traded peers' }), ' is thin, so its median is ', h('b', { text: 'shrunk toward the global median' }), ' of ', h('b', { text: multipleLabel(cal.global_multiple) }), ' with weight n/(n+' + cal.shrink_k + '). Every multiple is clamped to ', h('b', { text: multipleLabel(cal.multiple_floor) + '–' + multipleLabel(cal.multiple_cap) }), ' before use. Each row also carries a ', h('b', { text: 'confidence score' }), ' (how many peers priced it, and how tightly their multiples agree — IQR on a log scale) and a ', h('b', { text: 'value range' }), ': its own TVL and factors re-priced at its peer group’s first and third quartile multiples — the pooled quartiles where the group is too thin to show a spread — so a thin group’s uncertainty is printed on the row, not hidden behind a point estimate. The detail view names the traded peers nearest in TVL, so any multiple can be audited back to the protocols it came from.'),
       h('div', { class: 'formula', text: 'implied = round( tvl x category_multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )' }),
       h('p', { text: 'Two adjustments follow. Growth: a protocol adding TVL is worth more than one bleeding it, so the seven-day change moves the estimate by up to half its (clamped) size. Maturity: a protocol that has run for years with no token has demonstrated the staying power a launch rewards, so the estimate ramps from ' + m.maturity_floor + 'x to ' + (m.maturity_floor + m.maturity_range) + 'x across ' + m.maturity_days + ' days of age; an unknown listing date counts as ' + m.unknown_age_days + ' days. One function scores every row — no name is special-cased — and every row records the exact multiple it was priced with.' }),
+      h('h3', { text: 'The launch score' }),
+      h('p', null, 'The board’s second signal answers a different question: not what a launch would be worth, but how strongly this snapshot argues one is plausible. Five factors, each 0 to 100 and each reproducible from the row’s own figures: ', h('b', { text: 'scale' }), ' (the row’s log-TVL percentile among board rows), ', h('b', { text: 'tokenization' }), ' (the share of its category’s snapshot protocols that already trade), ', h('b', { text: 'evidence' }), ' (the pricing confidence, reused so a score never outruns its peer group), ', h('b', { text: 'maturity' }), ' (its position on the maturity ramp) and ', h('b', { text: 'momentum' }), ' (its clamped seven-day change mapped across the growth band). The weights are fixed and published; the detail view of every row shows its five factors and the counts behind them.'),
+      h('div', { class: 'formula', text: 'launch score = round( ' + (RADAR.launch_weights.scale / 100) + ' x scale + ' + (RADAR.launch_weights.tokenization / 100) + ' x tokenization + ' + (RADAR.launch_weights.evidence / 100) + ' x evidence + ' + (RADAR.launch_weights.maturity / 100) + ' x maturity + ' + (RADAR.launch_weights.momentum / 100) + ' x momentum )' }),
+      h('p', { text: 'A launch score is not a probability and not a prediction: nothing outside this snapshot — no announcement, no points programme, no market mood — enters it. It is a reading of the snapshot’s own structure, offered so a reader can sort the board by conviction as well as by value and see exactly where the two disagree: the largest protocol on the board scores mid-pack, because its category rarely tokenizes and its peer group is one protocol deep.' }),
       h('h3', { text: 'The calibration, from this snapshot' }),
       calibrationGrid(),
       h('h3', { text: 'What the board covers' }),
@@ -656,6 +725,7 @@
     return h('section', { class: 'detail-section' },
       h('h3', { text: 'The peers behind the multiple' }),
       h('p', { class: 'why-line', text: 'This row was priced from ' + groupName + ' in the snapshot. The ' + (peers.length === 1 ? 'peer' : peers.length + ' peers') + ' nearest to it in TVL:' }),
+      peerScatter(row),
       h('table', { class: 'peers' },
         h('thead', null, h('tr', null,
           h('th', { scope: 'col', text: 'Traded peer' }),
@@ -666,6 +736,103 @@
         tbody
       ),
       h('p', { class: 'why-line', text: 'Their median — after the shrinkage the equation above describes — is the multiple this row was priced with. Every figure is the snapshot’s own; nothing is looked up live.' })
+    );
+  }
+
+  /** An SVG element builder (the HTML `h` cannot create SVG nodes). */
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (key) {
+        var value = attrs[key];
+        if (key === 'text') node.textContent = value;
+        else if (value !== null && value !== undefined) node.setAttribute(key, value);
+      });
+    }
+    appendKids(node, Array.prototype.slice.call(arguments, 2));
+    return node;
+  }
+
+  /** One launch factor as a labelled bar with its score and the figures behind it. */
+  function factorRow(label, score, why) {
+    return h('div', { class: 'frow' },
+      h('div', { class: 'frow-head' }, h('span', { text: label }), h('b', { class: 'num', text: String(score) })),
+      h('div', { class: 'meter', 'aria-hidden': 'true' }, h('i', { style: 'width:' + score + '%' })),
+      h('p', { class: 'why', text: why })
+    );
+  }
+
+  /**
+   * The launch-score section of the detail view: the blended score, then
+   * each of its five factors with the row's own figures, so the blend can
+   * be re-derived from the page. A launch score is a ranking aid built
+   * only from this snapshot — it is not a probability and not a promise.
+   */
+  function launchSection(row) {
+    var f = row.launch_factors;
+    var w = RADAR.launch_weights;
+    var catName = row.category || 'the snapshot as a whole';
+    return h('section', { class: 'detail-section' },
+      h('h3', { text: 'Launch score — how strongly the snapshot argues for a token' }),
+      h('div', { class: 'confbox' },
+        h('div', { class: 'confhead' }, h('span', { text: 'Launch score' }), h('b', { text: row.launch_score + ' / 100 · ' + launchTier(row.launch_score) })),
+        h('div', { class: 'meter launchmeter', 'aria-hidden': 'true' }, h('i', { style: 'width:' + row.launch_score + '%' })),
+        h('p', { class: 'why', text: 'Blend: ' + (w.scale / 100) + ' x scale + ' + (w.tokenization / 100) + ' x tokenization + ' + (w.evidence / 100) + ' x evidence + ' + (w.maturity / 100) + ' x maturity + ' + (w.momentum / 100) + ' x momentum. Not a probability — a transparent ranking aid, computed by the same function for every row.' })
+      ),
+      factorRow('Scale', f.scale, 'TVL ' + money(row.tvl_usd) + ' — larger than about ' + f.scale + '% of the board, on a log scale. Launches are worth most where the locked value is.'),
+      factorRow('Tokenization', f.tokenization, row.category_traded + ' of ' + row.category_total + ' protocols in ' + catName + ' already trade. A category whose peers have launched has shown the path this one would follow.'),
+      factorRow('Evidence', f.evidence, 'The pricing confidence itself: ' + row.peer_count + ' traded peer' + (row.peer_count === 1 ? '' : 's') + ' behind the multiple, and how tightly their multiples agree. A score never outruns the peer group behind it.'),
+      factorRow('Maturity', f.maturity, (row.age_days === null ? 'Listing date unknown, counted as ' + RADAR.model.unknown_age_days + ' days' : 'Running tokenless for ' + row.age_days + ' days') + ' — its position on the ' + RADAR.model.maturity_floor + 'x to ' + (RADAR.model.maturity_floor + RADAR.model.maturity_range) + 'x maturity ramp over ' + RADAR.model.maturity_days + ' days.'),
+      factorRow('Momentum', f.momentum, 'Seven-day TVL change of ' + pctChange(row.change_7d) + ', mapped across the model’s [' + RADAR.model.growth_floor + '%, +' + RADAR.model.growth_cap + '%] growth band.')
+    );
+  }
+
+  /**
+   * The peer scatter: every traded peer of the group that priced the row,
+   * market-cap/TVL against TVL (both log scales), the group's raw median
+   * as a dashed line, and the row itself as a diamond at the multiple it
+   * was priced with. Drawn from data.js alone.
+   */
+  function peerScatter(row) {
+    var groups = RADAR.peer_groups || {};
+    var own = row.category ? groups[row.category] : null;
+    var useOwn = own && own.length >= 4;
+    var group = useOwn ? own : (groups['__pooled'] || []);
+    if (group.length < 2) return null;
+    var medianMultiple = useOwn ? row.peer_multiple : RADAR.calibration.global_multiple;
+    var groupName = useOwn ? 'its category, ' + row.category : 'the pooled set — this row’s category has too few traded peers to plot';
+    var W = 660, H = 292, L = 58, R = 16, T = 14, B = 36;
+    function logRange(values) {
+      var logs = values.map(function (v) { return Math.log10(Math.max(1e-6, v)); });
+      var lo = Math.min.apply(null, logs), hi = Math.max.apply(null, logs);
+      var pad = Math.max(0.08, (hi - lo) * 0.07);
+      return [lo - pad, hi + pad];
+    }
+    var xr = logRange(group.map(function (p) { return p.tvl_usd; }).concat([row.tvl_usd]));
+    var yr = logRange(group.map(function (p) { return p.multiple; }).concat([row.multiple_used, medianMultiple]));
+    function X(v) { return L + ((Math.log10(Math.max(1, v)) - xr[0]) / (xr[1] - xr[0])) * (W - L - R); }
+    function Y(v) { return T + (1 - (Math.log10(Math.max(1e-6, v)) - yr[0]) / (yr[1] - yr[0])) * (H - T - B); }
+    var kids = [];
+    kids.push(svgEl('line', { x1: L, y1: H - B, x2: W - R, y2: H - B, class: 'axis' }));
+    kids.push(svgEl('line', { x1: L, y1: T, x2: L, y2: H - B, class: 'axis' }));
+    kids.push(svgEl('text', { x: L, y: H - 14, class: 'axlabel', text: money(Math.pow(10, xr[0])) + ' TVL' }));
+    var maxTvlLabel = money(Math.pow(10, xr[1]));
+    kids.push(svgEl('text', { x: W - R, y: H - 14, class: 'axlabel end', 'text-anchor': 'end', text: maxTvlLabel }));
+    kids.push(svgEl('text', { x: L - 6, y: Y(Math.pow(10, yr[1])) + 4, class: 'axlabel', 'text-anchor': 'end', text: multipleLabel(Math.pow(10, yr[1])) }));
+    kids.push(svgEl('text', { x: L - 6, y: Y(Math.pow(10, yr[0])) + 4, class: 'axlabel', 'text-anchor': 'end', text: multipleLabel(Math.pow(10, yr[0])) }));
+    if (medianMultiple > 0) {
+      kids.push(svgEl('line', { x1: L, y1: Y(medianMultiple), x2: W - R, y2: Y(medianMultiple), class: 'median-line' }));
+      kids.push(svgEl('text', { x: W - R - 4, y: Y(medianMultiple) - 6, class: 'axlabel end accent', 'text-anchor': 'end', text: 'peer median ' + multipleLabel(medianMultiple) }));
+    }
+    group.forEach(function (p) {
+      kids.push(svgEl('circle', { cx: X(p.tvl_usd).toFixed(1), cy: Y(p.multiple).toFixed(1), r: 4, class: 'peer-dot' }, svgEl('title', { text: p.name + ' — TVL ' + money(p.tvl_usd) + ', mcap/TVL ' + multipleLabel(p.multiple) })));
+    });
+    var sx = X(row.tvl_usd), sy = Y(row.multiple_used);
+    kids.push(svgEl('path', { d: 'M ' + sx.toFixed(1) + ' ' + (sy - 8).toFixed(1) + ' L ' + (sx + 8).toFixed(1) + ' ' + sy.toFixed(1) + ' L ' + sx.toFixed(1) + ' ' + (sy + 8).toFixed(1) + ' L ' + (sx - 8).toFixed(1) + ' ' + sy.toFixed(1) + ' Z', class: 'self-dot' }));
+    kids.push(svgEl('text', { x: Math.min(sx + 12, W - R - 90), y: sy - 10, class: 'axlabel self-label', text: row.name + ' (priced)' }));
+    return h('div', { class: 'scatter-wrap' },
+      h('p', { class: 'why-line', text: 'Every traded peer in ' + groupName + ', plotted by TVL and market-cap/TVL (log scales). The diamond is ' + row.name + ' at the multiple it was priced with, after shrinkage; the dashed line is the plotted group’s raw median.' }),
+      svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'scatter', role: 'img', 'aria-label': 'Scatter of traded peers by TVL and market-cap to TVL, with this protocol marked' }, kids)
     );
   }
 
@@ -701,6 +868,7 @@
         h('div', { class: 'stat' }, h('span', { text: 'Age tokenless' }), h('b', { class: 'num', text: ageLabel(row.age_days) }))
       )
     ));
+    detailDialog.appendChild(launchSection(row));
     detailDialog.appendChild(h('section', { class: 'detail-section' },
       h('h3', { text: 'Why this value' }),
       h('div', { class: 'equation' },
@@ -744,6 +912,7 @@
     shell.appendChild(topBar());
     shell.appendChild(introBlock());
     if (view.tab === 'board') shell.appendChild(methodBand());
+    if (view.tab === 'board') shell.appendChild(insightStrips());
     shell.appendChild(buildControls());
     if (view.tab === 'board') {
       shell.appendChild(boardPanel());
